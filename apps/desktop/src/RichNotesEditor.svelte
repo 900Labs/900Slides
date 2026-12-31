@@ -211,16 +211,16 @@
     const next = paragraphsToTokens(incoming)
     modelSlideId = sourceSlideId
     tokens = next
-    text = joinTokens(next)
-    prevText = text
+    const nextText = joinTokens(next)
+    text = nextText
+    prevText = nextText
   })
 
   /** Patches the token model for a typed change via a minimal prefix/suffix diff. */
   function handleInput(event: Event): void {
-    // Read the DOM value: custom input listeners can run before bind:value.
-    text = (event.currentTarget as HTMLTextAreaElement).value
     const a = prevText
-    const b = text
+    const b = (event.currentTarget as HTMLTextAreaElement).value
+    text = b
     const minLen = Math.min(a.length, b.length)
     let prefix = 0
     while (prefix < minLen && a[prefix] === b[prefix]) prefix += 1
@@ -320,7 +320,7 @@
   <textarea
     bind:this={textareaEl}
     class="rich-notes-input"
-    bind:value={text}
+    value={text}
     oninput={handleInput}
     onblur={commit}
     aria-label="Rich-text speaker notes"

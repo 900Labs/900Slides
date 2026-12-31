@@ -1,13 +1,12 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core'
-  import { onDestroy } from 'svelte'
+  import { onDestroy, tick, untrack } from 'svelte'
   import { createDraftQueue } from './lib/draftQueue.js'
-  import { shapeKeyboardAction } from './lib/shapeKeyboard.js'
+  import { canDropShape, shapeKeyboardAction, shouldSelectShapeOnFocus } from './lib/shapeKeyboard.js'
   import type {
     AnimationDto,
     BorderEdgeDto,
     BuildEffectDto,
-    CellAlignDto,
     ChartShapeSnapshot,
     ColorDto,
     CropDto,
@@ -34,14 +33,23 @@
     TableCellDto,
     TableShapeSnapshot,
     TextBoxSnapshot,
-    VerticalAlignDto,
   } from './lib/types'
   import { codeLineState } from './lib/codeSteps'
   import {
-    alignParagraphs,
-    preserveEditedRuns as preserveEditedRunsImpl,
-  } from './lib/preserveTextRuns.js'
+    applyParagraphStyle as patchParagraphStyle,
+    applyRunStyle as patchRunStyle,
+    detectTextReplacement,
+    paragraphListMarkers,
+    replaceTextRange,
+    tableCellParagraphs,
+    textFormatState,
+    textFromParagraphs,
+    toggleTextFormat,
+    toggleTypingFormat,
+  } from './lib/textBoxEditing.js'
+  import type { ParagraphStylePatch, RunFormat, RunStylePatch, TextRange, TypingFormat } from './lib/textBoxEditing.js'
   import { slideSurfaceDimensions } from './lib/canvasScale.js'
+  import { layoutTabFields, spacingCss, tabbedRunLines } from './lib/tableParagraphLayout.js'
   import { linePlacementFromPoints } from './lib/shapePlacement.js'
   import { composeShapeTransform, supportsDirectResize } from './lib/shapeTransform.js'
 
@@ -62,6 +70,10 @@
       shapeIndex: number
       paragraphs: ParagraphDto[]
     }) => void | Promise<void>
+    /** Routes native textarea undo and redo through the document history. */
+    onTextHistory?: (action: 'undo' | 'redo') => void
+    /** Keep cell focus while a history snapshot replaces its text. */
+    lockCellEditing?: boolean
     /** Callback invoked when a table cell's text is edited. */
     onSetCellText?: (detail: {
       slideId: string
@@ -69,6 +81,7 @@
       row: number
       col: number
       text: string
+      richText: ParagraphDto[]
     }) => void | Promise<void>
     /** Reports uncommitted edits, including commits still in flight. */
     onDraftChange?: (dirty: boolean) => void
@@ -139,6 +152,8 @@
     headingFont = 'sans-serif',
     media,
     onEditTextBox,
+    onTextHistory,
+    lockCellEditing = false,
     onSetCellText,
     onDraftChange,
     onCellFocus,
@@ -362,18 +377,6 @@
     }
   }
 
-  /** Joins all runs in all paragraphs into a single editable string. */
-  function textFromParagraphs(paragraphs: ParagraphDto[]): string {
-    return paragraphs
-      .map((paragraph) => paragraph.runs.map((run) => run.text).join(''))
-      .join('\n')
-  }
-
-  /** Concatenates the run text of a single paragraph. */
-  function paragraphText(paragraph: ParagraphDto): string {
-    return paragraph.runs.map((run) => run.text).join('')
-  }
-
   /** Class name for a paragraph based on its style. */
   function paragraphClass(style: ParagraphStyleDto): string {
     const classes: string[] = []
@@ -445,63 +448,74 @@
     return fontStack(run.fontFamily ?? 'Courier New', run.code || paragraph.style.codeBlock)
   }
 
-  /** Native textareas use one type style. Match the leading paragraph while
-   *  retaining every individual run's formatting in the editable draft. */
-  function editorTypography(paragraphs: ParagraphDto[]): string {
+  /** Use uniform font styling while a native textarea owns the selection. */
+  function editorTypography(paragraphs: ParagraphDto[], cellAlign?: TableCellDto['align']) {
     const paragraph = paragraphs[0]
-    const run = paragraph?.runs[0]
+    const formatting = textFormatState(paragraphs)
     const headingScale: Record<string, number> = { h1: 2, h2: 1.5, h3: 1.25, h4: 1.1, h5: 1, h6: 0.9 }
-    const defaultSize = 24 * (headingScale[paragraph?.style.heading ?? ''] ?? 1)
-    const size = run ? runFontSize(run) ?? `${defaultSize}px` : `${defaultSize}px`
-    const font = paragraph ? (run && runFont(run, paragraph)) ?? paragraphFont(paragraph) : fontStack(bodyFont)
-    return `font-size: ${size}; font-family: ${font}; font-weight: ${run?.bold || paragraph?.style.heading ? 'bold' : 'normal'}; font-style: ${run?.italic ? 'italic' : 'normal'};`
-  }
+    const defaultSize = (cellAlign ? 11 * 96 / 72 : 24) * (headingScale[paragraph?.style.heading ?? ''] ?? 1)
+    const size = typeof formatting.fontSize === 'number' && Number.isFinite(formatting.fontSize) && formatting.fontSize > 0
+      ? formatting.fontSize * EMU_TO_PX : defaultSize
+    const runs = paragraphs.flatMap(({ runs }) => runs).filter(({ text }) => /[^\n]/.test(text))
+    const uniformCode = runs.length > 0 && runs.every(({ code }) => code)
+    const explicitFont = formatting.fontFamily !== 'mixed' ? formatting.fontFamily : undefined
+    const font = explicitFont || uniformCode
+      ? fontStack(explicitFont ?? 'Courier New', uniformCode)
+      : paragraph ? paragraphFont(paragraph) : fontStack(bodyFont)
+    const bold = runs.length > 0 && paragraphs.every(({ style, runs }) =>
+      style.heading || runs.every((item) => item.bold || !/[^\n]/.test(item.text)))
+    const italic = runs.length > 0 && paragraphs.every(({ style, runs }) =>
+      style.blockquote || runs.every((item) => item.italic || !/[^\n]/.test(item.text)))
+    const color = formatting.color && formatting.color !== 'mixed' ? toRgba(formatting.color) : undefined
+    const firstAlign = paragraph?.style.alignment ?? cellAlign
+    const alignment = cellAlign
+      ? paragraphs.every(({ style }) => (style.alignment ?? cellAlign) === firstAlign) ? firstAlign : cellAlign
+      : formatting.alignment === 'mixed' ? 'left' : formatting.alignment
+    const indent = paragraphIndent(formatting.indentLevel === 'mixed' ? 0 : formatting.indentLevel)
+    const markerLength = paragraphListMarkers(paragraphs).reduce((max, marker) => Math.max(max, marker.length), 0)
+    const markerWidth = markerLength > 0 ? `${markerLength + 0.75}ch` : '0px'
+    const padding = cellAlign ? '' : `padding-left: calc(0.25rem + ${indent} + ${markerWidth});`
+    const decorationLines = [
+      formatting.underline === true ? 'underline' : '',
+      formatting.strikethrough === true ? 'line-through' : '',
+    ].filter(Boolean).join(' ')
+    const decoration = cellAlign ? `text-decoration: ${decorationLines || 'none'};` : ''
+    const lineSpacing = cellAlign && formatting.lineSpacing !== 'mixed' ? spacingCss(formatting.lineSpacing, true) : undefined
+    const lineHeight = lineSpacing === undefined ? '' : `line-height: ${lineSpacing};`
+    const tabInterval = cellAlign && typeof formatting.defaultTabSize === 'number' && formatting.defaultTabSize > 0
+      ? `tab-size: ${toPx(formatting.defaultTabSize)};` : ''
 
-  /** Preserves formatting in untouched portions of a textarea edit. */
-  function preserveEditedRuns(text: string, original: ParagraphDto): RunDto[] {
-    return preserveEditedRunsImpl(text, original) as RunDto[]
-  }
-
-  /** Builds a paragraph DTO, preserving its styles and runs during plain-text edits. */
-  function buildParagraph(
-    text: string,
-    original: ParagraphDto | undefined,
-  ): ParagraphDto {
-    if (original && paragraphText(original) === text) {
-      return original
-    }
     return {
-      runs: text
-        ? original
-          ? preserveEditedRuns(text, original)
-          : [
-              {
-                text,
-                bold: false,
-                italic: false,
-                underline: false,
-                strikethrough: false,
-                verticalAlign: 'baseline' as VerticalAlignDto,
-                code: false,
-              },
-            ]
-        : [],
-      listStyle: original?.listStyle ?? 'none',
-      style: original?.style ?? {
-        blockquote: false,
-        codeBlock: false,
-        indentLevel: 0,
-      },
+      style: `font-size: ${size}px; font-family: ${font}; font-weight: ${bold ? 'bold' : 'normal'}; font-style: ${italic ? 'italic' : 'normal'}; text-align: ${alignment}; ${padding} ${decoration} ${lineHeight} ${tabInterval}`,
+      color: highContrast ? undefined : color,
     }
   }
 
+  function paragraphIndent(level: number): string {
+    return toPx((level ?? 0) * 360_000)
+  }
+
+  type CellAddress = { row: number; col: number }
   type Draft =
     | { kind: 'text'; slideId: string; shapeIndex: number; text: string; paragraphs: ParagraphDto[] }
-    | { kind: 'cell'; slideId: string; shapeIndex: number; row: number; col: number; text: string }
+    | { kind: 'cell'; slideId: string; shapeIndex: number; row: number; col: number; text: string; richText: ParagraphDto[] }
 
   /** Makes the queue's pending values visible to Svelte without binding the
    *  textarea to snapshots returned by an older asynchronous request. */
   let draftRevision = $state(0)
+  let cellTextarea = $state<HTMLTextAreaElement | null>(null)
+  let textSelection = $state<{ textarea: HTMLTextAreaElement; text: string; range: TextRange } | null>(null)
+  let typingFormat = $state<{ textarea: HTMLTextAreaElement; caret: number; style: TypingFormat } | null>(null)
+  let compositionValue = $state<{ textarea: HTMLTextAreaElement; text: string } | null>(null)
+  type InputCapture = {
+    textarea: HTMLTextAreaElement
+    paragraphs: ParagraphDto[]
+    range: TextRange & { inputType: string }
+    typingFormat?: TypingFormat
+  }
+  let beforeEdit: InputCapture | undefined
+  let compositionEdit: InputCapture | undefined
+
   const drafts = createDraftQueue<Draft>({
     commit: async (draft) => {
       if (draft.kind === 'text') await onEditTextBox?.(draft)
@@ -509,10 +523,11 @@
     },
     onChange: (dirty) => {
       draftRevision += 1
-      onDraftChange?.(dirty)
+      onDraftChange?.(dirty || compositionValue !== null)
     },
   })
   onDestroy(() => {
+    cancelDrag()
     drafts.dispose()
     for (const timer of spellTimers.values()) clearTimeout(timer)
     spellTokens.clear()
@@ -520,6 +535,9 @@
 
   /** Await before commands that save, navigate, or replace the document. */
   export async function flushEdits(): Promise<void> {
+    if (compositionEdit && compositionValue) {
+      finishComposition(compositionEdit.textarea, Number(compositionEdit.textarea.dataset.shapeIndex))
+    }
     await drafts.flush()
   }
 
@@ -527,36 +545,193 @@
     return `${slide.id}:${shapeIndex}:${row ?? 'text'}:${col ?? ''}`
   }
 
+  function textBoxParagraphs(shapeIndex: number, paragraphs: ParagraphDto[]): ParagraphDto[] {
+    void draftRevision
+    const pending = drafts.peek(draftKey(shapeIndex))
+    return pending?.kind === 'text' ? pending.paragraphs : paragraphs
+  }
+
   function textBoxValue(shapeIndex: number, paragraphs: ParagraphDto[]): string {
+    if (compositionValue?.textarea === editBoxTextarea && shapeIndex === editingShapeIndex) {
+      return compositionValue.text
+    }
     void draftRevision
-    return drafts.peek(draftKey(shapeIndex))?.text ?? textFromParagraphs(paragraphs)
+    const pending = drafts.peek(draftKey(shapeIndex))
+    return pending?.kind === 'text' ? pending.text : textFromParagraphs(paragraphs)
   }
 
-  function cellValue(shapeIndex: number, row: number, col: number, text: string): string {
-    void draftRevision
-    return drafts.peek(draftKey(shapeIndex, row, col))?.text ?? text
+  function cellAddress(textarea: HTMLTextAreaElement): CellAddress | undefined {
+    const { row, col } = textarea.dataset
+    return row === undefined || col === undefined ? undefined : { row: Number(row), col: Number(col) }
   }
 
-  /** Reconcile against the latest local runs, including edits still in flight. */
-  function queueTextBox(textarea: HTMLTextAreaElement, shapeIndex: number): void {
-    if (!onEditTextBox) return
-    const key = draftKey(shapeIndex)
-    const pending = drafts.peek(key)
-    const textBox = slide.shapes[shapeIndex]?.value as TextBoxSnapshot | undefined
-    if (!textBox?.paragraphs) return
-    const originalParagraphs = pending?.kind === 'text' ? pending.paragraphs : textBox.paragraphs
-    if (textarea.value === textFromParagraphs(originalParagraphs)) return
-    const lines = textarea.value.split('\n')
-    const originals = alignParagraphs(lines, originalParagraphs) as Array<ParagraphDto | undefined>
-    drafts.set(key, {
-      kind: 'text', slideId: slide.id, shapeIndex, text: textarea.value,
-      paragraphs: lines.map((line, index) => buildParagraph(line, originals[index])),
-    })
+  function cellParagraphs(shapeIndex: number, row: number, col: number, cell: TableCellDto, isHeader: boolean): ParagraphDto[] {
+    void draftRevision
+    const draft = drafts.peek(draftKey(shapeIndex, row, col))
+    return draft?.kind === 'cell' ? draft.richText : tableCellParagraphs(cell, isHeader)
+  }
+
+  function editingValue(textarea: HTMLTextAreaElement | null, paragraphs: ParagraphDto[]): string {
+    return compositionValue && compositionValue.textarea === textarea
+      ? compositionValue.text
+      : textFromParagraphs(paragraphs)
+  }
+
+  function currentParagraphs(shapeIndex: number, address?: CellAddress): ParagraphDto[] | undefined {
+    const shape = slide.shapes[shapeIndex]
+    if (address && shape?.kind === 'table') {
+      const table = shape.value as TableShapeSnapshot
+      const { row, col } = address
+      const cell = table.rows[row]?.cells[col]
+      return cell ? cellParagraphs(shapeIndex, row, col, cell, table.headerRow && row === 0) : undefined
+    }
+    return shape?.kind === 'text_box' ? textBoxParagraphs(shapeIndex, (shape.value as TextBoxSnapshot).paragraphs) : undefined
+  }
+
+  function writeTextDraft(shapeIndex: number, paragraphs: ParagraphDto[], address?: CellAddress, separate = false): void {
+    const detail = { slideId: slide.id, shapeIndex, text: textFromParagraphs(paragraphs) }
+    const draft: Draft = address
+      ? { kind: 'cell', ...detail, ...address, richText: paragraphs }
+      : { kind: 'text', ...detail, paragraphs }
+    drafts.set(draftKey(shapeIndex, address?.row, address?.col), draft, { separate })
+  }
+
+  function textareaRange(textarea: HTMLTextAreaElement): TextRange {
+    return { start: textarea.selectionStart, end: textarea.selectionEnd }
+  }
+
+  function retainedTypingFormat(textarea: HTMLTextAreaElement, range: TextRange): TypingFormat | undefined {
+    if (typingFormat?.textarea === textarea && range.start === range.end && range.start === typingFormat.caret) {
+      return typingFormat.style
+    }
+  }
+
+  function updateTextSelection(textarea: HTMLTextAreaElement, preserveTyping = false): void {
+    const range = textareaRange(textarea)
+    if (typingFormat?.textarea === textarea && !preserveTyping && !retainedTypingFormat(textarea, range)) {
+      typingFormat = null
+    }
+    if (textSelection?.textarea === textarea && textSelection.text === textarea.value &&
+        textSelection.range.start === range.start && textSelection.range.end === range.end) return
+    textSelection = { textarea, text: textarea.value, range }
+  }
+
+  function formattingTextarea(shapeIndex: number): HTMLTextAreaElement | null {
+    if (slide.shapes[shapeIndex]?.kind === 'table') return cellTextarea
+    return shapeIndex === editingShapeIndex ? editBoxTextarea : null
+  }
+
+  /** Capture the native range before focus moves to an inspector control. */
+  export function captureTextSelection(shapeIndex: number): void {
+    const textarea = formattingTextarea(shapeIndex)
+    if (textarea && document.activeElement === textarea && textarea.dataset.slideId === slide.id &&
+        Number(textarea.dataset.shapeIndex) === shapeIndex &&
+        compositionEdit?.textarea !== textarea) updateTextSelection(textarea)
+  }
+
+  function formattingTarget(shapeIndex: number) {
+    const textarea = formattingTextarea(shapeIndex)
+    const address = textarea ? cellAddress(textarea) : undefined
+    const paragraphs = currentParagraphs(shapeIndex, address)
+    if (!paragraphs) return undefined
+    if (!textarea && shapeIndex !== editingShapeIndex) return { paragraphs, textarea, range: undefined, address }
+    if (!textarea || textarea.dataset.slideId !== slide.id || Number(textarea.dataset.shapeIndex) !== shapeIndex ||
+        compositionValue?.textarea === textarea || textSelection?.textarea !== textarea) return undefined
+    if (textSelection.text !== textFromParagraphs(paragraphs)) return undefined
+    return { paragraphs, textarea, range: textSelection.range, address }
+  }
+
+  export function getTextFormatState(shapeIndex: number) {
+    const target = formattingTarget(shapeIndex)
+    if (!target) return undefined
+    const { paragraphs, textarea, range } = target
+    return textFormatState(paragraphs, range, textarea && range ? retainedTypingFormat(textarea, range) : undefined)
+  }
+
+  async function commitTextFormat(shapeIndex: number, original: ParagraphDto[], edited: ParagraphDto[], address?: CellAddress): Promise<void> {
+    if (edited === original) return
+    writeTextDraft(shapeIndex, edited, address, true)
+    await drafts.flush()
+  }
+
+  export async function applyTextFormat(shapeIndex: number, format: RunFormat): Promise<void> {
+    captureTextSelection(shapeIndex)
+    const target = formattingTarget(shapeIndex)
+    if (!target || !(target.address ? onSetCellText : onEditTextBox) ||
+        (target.textarea && compositionEdit?.textarea === target.textarea)) return
+    const { paragraphs, textarea, range } = target
+    if (textarea && range && range.start === range.end) {
+      const style = toggleTypingFormat(paragraphs, range, format, retainedTypingFormat(textarea, range))
+      typingFormat = { textarea, caret: range.start, style }
+      return
+    }
+    await commitTextFormat(shapeIndex, paragraphs, toggleTextFormat(paragraphs, range, format), target.address)
+  }
+
+  export async function applyRunStyle(shapeIndex: number, patch: RunStylePatch): Promise<void> {
+    captureTextSelection(shapeIndex)
+    const target = formattingTarget(shapeIndex)
+    if (!target || !(target.address ? onSetCellText : onEditTextBox) ||
+        (target.textarea && compositionEdit?.textarea === target.textarea)) return
+    const { paragraphs, textarea, range } = target
+    if (textarea && range && range.start === range.end) {
+      typingFormat = { textarea, caret: range.start, style: { ...retainedTypingFormat(textarea, range), ...patch } }
+      return
+    }
+    await commitTextFormat(shapeIndex, paragraphs, patchRunStyle(paragraphs, range, patch), target.address)
+  }
+
+  export async function applyParagraphStyle(shapeIndex: number, patch: ParagraphStylePatch): Promise<void> {
+    captureTextSelection(shapeIndex)
+    const target = formattingTarget(shapeIndex)
+    if (!target || !(target.address ? onSetCellText : onEditTextBox) ||
+        (target.textarea && compositionEdit?.textarea === target.textarea)) return
+    const { paragraphs, range } = target
+    await commitTextFormat(shapeIndex, paragraphs, patchParagraphStyle(paragraphs, range, patch), target.address)
+  }
+
+  /** Insert a literal tab without taking over the Tab key used for navigation. */
+  export function insertCellTab(shapeIndex: number): void {
+    captureTextSelection(shapeIndex)
+    const target = formattingTarget(shapeIndex)
+    if (!target?.address || !target.textarea || !target.range || lockCellEditing ||
+        compositionEdit?.textarea === target.textarea) return
+    const { paragraphs, textarea, range } = target
+    const capture = {
+      textarea, paragraphs, range: { ...range, inputType: 'insertText' },
+      typingFormat: retainedTypingFormat(textarea, range),
+    }
+    textarea.setRangeText('\t', range.start, range.end, 'end')
+    queueTextEdit(textarea, shapeIndex, capture)
+    textarea.focus()
+    textarea.setSelectionRange(range.start + 1, range.start + 1)
+    updateTextSelection(textarea, true)
+  }
+
+  /** Reconcile against the pre-input runs, including edits still in flight. */
+  function queueTextEdit(textarea: HTMLTextAreaElement, shapeIndex: number, capture?: InputCapture): void {
+    const address = cellAddress(textarea)
+    const current = currentParagraphs(shapeIndex, address)
+    if (!(address ? onSetCellText : onEditTextBox) || !current || textarea.dataset.slideId !== slide.id) return
+    const original = capture?.paragraphs ?? current
+    const oldText = textFromParagraphs(original)
+    const change = detectTextReplacement(oldText, textarea.value, capture?.range, textarea.selectionEnd)
+    const paragraphs = change ? replaceTextRange(original, change, capture?.typingFormat) : original
+    const currentText = original === current ? oldText : textFromParagraphs(current)
+    if (paragraphs !== current && (currentText !== textarea.value || JSON.stringify(paragraphs) !== JSON.stringify(current))) {
+      writeTextDraft(shapeIndex, paragraphs, address)
+    }
+    if (capture?.typingFormat && change) {
+      typingFormat = { textarea, caret: textarea.selectionEnd, style: capture.typingFormat }
+    }
+    updateTextSelection(textarea, compositionEdit?.textarea === textarea)
   }
 
   /** Blur starts an immediate flush; explicit document actions await flushEdits. */
   function handleBlur(event: FocusEvent, shapeIndex: number): void {
-    queueTextBox(event.target as HTMLTextAreaElement, shapeIndex)
+    const textarea = event.target as HTMLTextAreaElement
+    if (compositionEdit?.textarea === textarea) finishComposition(textarea, shapeIndex)
+    else if (!cellAddress(textarea)) queueTextEdit(textarea, shapeIndex)
     void flushEdits().catch(() => {})
   }
 
@@ -739,11 +914,6 @@
     ].join(';')
   }
 
-  /** CSS `text-align` for a cell alignment. */
-  function cellTextAlign(align: CellAlignDto): string {
-    return align
-  }
-
   /** Cumulative column left edges, in EMU, starting at 0. */
   function columnOffsets(widths: number[]): number[] {
     const offsets: number[] = []
@@ -766,17 +936,6 @@
     return offsets
   }
 
-  /** Capture a table edit on every input, before another command can run. */
-  function queueCellText(
-    event: Event, shapeIndex: number, row: number, col: number, original: string,
-  ): void {
-    if (!onSetCellText) return
-    const text = (event.currentTarget as HTMLTextAreaElement).value
-    const key = draftKey(shapeIndex, row, col)
-    if (text === (drafts.peek(key)?.text ?? original)) return
-    drafts.set(key, { kind: 'cell', slideId: slide.id, shapeIndex, row, col, text })
-  }
-
   /** Cache for rendered chart SVGs, keyed by a stable shape key. */
   const chartSvgCache = new Map<string, string>()
 
@@ -785,8 +944,6 @@
   // the textarea; the textarea itself stays fully editable. Spell-check runs
   // via async invoke on a debounce so it never blocks typing.
 
-  /** Live (possibly uncommitted) textarea text per text-box shape index. */
-  let liveText = $state<Record<number, string>>({})
   /** Last spell-check result per shape, paired with the exact text it covers. */
   let spellChecked = $state<Record<number, { text: string; errors: MisspellingDto[] }>>({})
   /** Per-shape debounce timers and tokens (cancel stale checks on new input). */
@@ -828,7 +985,6 @@
   $effect(() => {
     if (slide.id === lastSlideId) return
     lastSlideId = slide.id
-    liveText = {}
     spellChecked = {}
     spellMenu = null
     spellMenuTextarea = null
@@ -846,7 +1002,9 @@
   // overlay content is re-rendered (which resets scrollTop to 0).
   $effect(() => {
     void spellChecked
-    void liveText
+    void draftRevision
+    void compositionValue
+    void slide.shapes
     if (!canvasEl) return
     for (const overlay of Array.from(canvasEl.querySelectorAll<HTMLElement>('.text-box-overlay'))) {
       const textarea = overlay.parentElement?.querySelector('textarea')
@@ -882,37 +1040,40 @@
     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   }
 
-  /** Builds the overlay HTML: escaped text with misspelled words wrapped in
-   *  spans carrying their JS char offsets for hit-testing. */
-  function overlayMarkup(text: string, errors: MisspellingDto[]): string {
-    const spans = errors
-      .map((e) => ({
-        start: byteOffsetToChar(text, e.byteStart),
-        end: byteOffsetToChar(text, e.byteEnd),
-      }))
-      .filter((s) => s.start <= s.end)
-      .sort((a, b) => a.start - b.start)
-
+  /** Misspelled words carry their offsets into the textarea for hit-testing. */
+  function overlayMarkup(text: string, spans: TextRange[], start: number, end: number): string {
     let html = ''
-    let pos = 0
+    let pos = start
     for (const span of spans) {
-      if (span.start < pos) continue
+      if (span.start < pos || span.start === span.end || span.end > end) continue
       html += escapeHtml(text.slice(pos, span.start))
       const word = text.slice(span.start, span.end)
       html += `<span class="misspelled" data-start="${span.start}" data-end="${span.end}">${escapeHtml(word)}</span>`
       pos = span.end
     }
-    html += escapeHtml(text.slice(pos))
+    html += escapeHtml(text.slice(pos, end))
     return html
   }
 
-  /** Overlay markup for a text box: the live text with squiggles when the last
-   *  check matches the current text (avoids misaligned stale squiggles). */
-  function textBoxOverlay(shapeIndex: number, paragraphs: ParagraphDto[]): string {
-    const text = liveText[shapeIndex] ?? textFromParagraphs(paragraphs)
+  /** List markers sit in the gutter outside the native text and its offsets. */
+  function textBoxOverlay(shapeIndex: number, paragraphs: ParagraphDto[]) {
+    const text = textBoxValue(shapeIndex, paragraphs)
     const checked = spellChecked[shapeIndex]
     const errors = checked && checked.text === text ? checked.errors : []
-    return overlayMarkup(text, errors)
+    const spans = errors.map(({ byteStart, byteEnd }) => ({
+      start: byteOffsetToChar(text, byteStart), end: byteOffsetToChar(text, byteEnd),
+    })).sort((a, b) => a.start - b.start)
+    if (text !== textFromParagraphs(paragraphs)) {
+      return [{ marker: '', html: overlayMarkup(text, spans, 0, text.length) }]
+    }
+    const markers = paragraphListMarkers(paragraphs)
+    let start = 0
+    return paragraphs.map((paragraph, index) => {
+      const end = start + paragraph.runs.reduce((length, run) => length + run.text.length, 0)
+      const html = overlayMarkup(text, spans, start, end)
+      start = end + 1
+      return { marker: markers[index], html }
+    })
   }
 
   /** Schedules a debounced spell-check for a text box. */
@@ -934,13 +1095,52 @@
     spellTimers.set(shapeIndex, timer)
   }
 
-  /** Handles textarea input: records live text and schedules a check. */
+  function captureInput(textarea: HTMLTextAreaElement, shapeIndex: number, inputType: string): InputCapture | undefined {
+    const paragraphs = currentParagraphs(shapeIndex, cellAddress(textarea))
+    if (!paragraphs) return undefined
+    const range = textareaRange(textarea)
+    return { textarea, paragraphs, range: { ...range, inputType }, typingFormat: retainedTypingFormat(textarea, range) }
+  }
+
+  function handleBeforeInput(event: InputEvent, shapeIndex: number): void {
+    if ((event.inputType === 'historyUndo' || event.inputType === 'historyRedo') && event.cancelable && onTextHistory) {
+      event.preventDefault()
+      onTextHistory(event.inputType === 'historyUndo' ? 'undo' : 'redo')
+      return
+    }
+    if (compositionEdit || event.isComposing) return
+    beforeEdit = captureInput(event.currentTarget as HTMLTextAreaElement, shapeIndex, event.inputType)
+  }
+
+  function startComposition(event: CompositionEvent, shapeIndex: number): void {
+    const textarea = event.currentTarget as HTMLTextAreaElement
+    beforeEdit = undefined
+    compositionEdit = captureInput(textarea, shapeIndex, 'insertCompositionText')
+  }
+
+  function finishComposition(textarea: HTMLTextAreaElement, shapeIndex: number): void {
+    const capture = compositionEdit?.textarea === textarea ? compositionEdit : undefined
+    if (!capture) return
+    queueTextEdit(textarea, shapeIndex, capture)
+    compositionEdit = undefined
+    compositionValue = null
+    onDraftChange?.(drafts.isDirty())
+    if (!cellAddress(textarea)) scheduleSpellCheck(shapeIndex, textarea.value)
+  }
+
   function handleInput(event: Event, shapeIndex: number): void {
     const textarea = event.currentTarget as HTMLTextAreaElement
-    liveText = { ...liveText, [shapeIndex]: textarea.value }
-    queueTextBox(textarea, shapeIndex)
+    if (compositionEdit?.textarea === textarea) {
+      compositionValue = { textarea, text: textarea.value }
+      onDraftChange?.(true)
+      syncScroll(event)
+      return
+    }
+    const capture = beforeEdit?.textarea === textarea ? beforeEdit : undefined
+    beforeEdit = undefined
+    queueTextEdit(textarea, shapeIndex, capture)
     syncScroll(event)
-    scheduleSpellCheck(shapeIndex, textarea.value)
+    if (!cellAddress(textarea)) scheduleSpellCheck(shapeIndex, textarea.value)
   }
 
   /** Mirrors the textarea scroll position onto the squiggle overlay. */
@@ -1071,12 +1271,15 @@
     if (!menu || !textarea) return
     const text = textarea.value
     const next = text.slice(0, menu.start) + replacement + text.slice(menu.end)
+    const paragraphs = currentParagraphs(spellMenuShapeIndex)
+    if (!paragraphs || text.slice(menu.start, menu.end) !== menu.word) return
+    const edited = replaceTextRange(paragraphs, { start: menu.start, end: menu.end, text: replacement })
     textarea.value = next
     const caret = menu.start + replacement.length
     textarea.focus()
     textarea.setSelectionRange(caret, caret)
-    liveText = { ...liveText, [spellMenuShapeIndex]: next }
-    queueTextBox(textarea, spellMenuShapeIndex)
+    writeTextDraft(spellMenuShapeIndex, edited, undefined, true)
+    updateTextSelection(textarea)
     void flushEdits().catch(() => {})
     scheduleSpellCheck(spellMenuShapeIndex, next)
   }
@@ -1094,7 +1297,6 @@
       // Persistence failure should not crash the editor.
     }
     const text = textarea.value
-    liveText = { ...liveText, [spellMenuShapeIndex]: text }
     scheduleSpellCheck(spellMenuShapeIndex, text)
   }
 
@@ -1173,6 +1375,8 @@
 
   /** Active pointer-drag session (imperative, not reactive). */
   let dragStart: {
+    pointerId: number
+    slideId: string
     shapeIndex: number
     mode: DragMode
     startX: number
@@ -1248,7 +1452,10 @@
     // Resize handles sit above the body; stop the event so the body's move
     // pointer-down handler does not also run.
     if (mode !== 'move') event.stopPropagation()
+    cancelDrag()
     dragStart = {
+      pointerId: event.pointerId,
+      slideId: slide.id,
       shapeIndex,
       mode,
       startX: event.clientX,
@@ -1257,13 +1464,16 @@
       rotation: shapeRotationOf(shape),
       moved: false,
     }
+    window.addEventListener('blur', cancelDrag)
+    window.addEventListener('pointercancel', cancelDrag)
     window.addEventListener('pointermove', onDragMove)
     window.addEventListener('pointerup', onDragUp)
   }
 
   /** Updates the live preview frame as the pointer moves. */
   function onDragMove(event: PointerEvent): void {
-    if (!dragStart) return
+    if (!dragStart || event.pointerId !== dragStart.pointerId) return
+    if ((event.buttons & 1) === 0 || dragStart.slideId !== slide.id) return cancelDrag()
     const dx = event.clientX - dragStart.startX
     const dy = event.clientY - dragStart.startY
     if (!dragStart.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
@@ -1277,18 +1487,36 @@
     dragPreview = { shapeIndex: dragStart.shapeIndex, frame }
   }
 
-  /** Ends the drag session, committing the transform if the pointer moved. */
-  function onDragUp(): void {
+  function cancelDrag(): void {
+    window.removeEventListener('blur', cancelDrag)
+    window.removeEventListener('pointercancel', cancelDrag)
     window.removeEventListener('pointermove', onDragMove)
     window.removeEventListener('pointerup', onDragUp)
-    const start = dragStart
-    const preview = dragPreview
     dragStart = null
     dragPreview = null
-    if (!start || !start.moved || !preview) return
+  }
+
+  $effect(() => {
+    void slide.id
+    return cancelDrag
+  })
+
+  /** The release point is authoritative. A native menu or window switch
+   * can interrupt pointer events and leave a stale preview position. */
+  function onDragUp(event: PointerEvent): void {
+    const start = dragStart
+    if (!start || start.pointerId !== event.pointerId) return
+    cancelDrag()
+    if (!start.moved || start.slideId !== slide.id || event.button !== 0) return
+    const dx = event.clientX - start.startX
+    const dy = event.clientY - start.startY
+    if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
+    const frame = applyDrag(start.mode, start.startFrame,
+      dx * PX_TO_EMU / slideSurface.surfaceScale, dy * PX_TO_EMU / slideSurface.surfaceScale)
+    if (!canDropShape(frame, slideSize)) return
     onUpdateShapeTransform?.({
       shapeIndex: start.shapeIndex,
-      transform: { frame: preview.frame, rotation: start.rotation },
+      transform: { frame, rotation: start.rotation },
     })
   }
 
@@ -1300,6 +1528,13 @@
     if (event.target instanceof HTMLElement && event.target.closest('textarea, input, select, [contenteditable="true"]')) return
     if (shapeIndex === editingShapeIndex) return
     beginDrag(event, shapeIndex, 'move')
+  }
+
+  /** Keep keyboard focus and the selected shape aligned without reacting to child editors. */
+  function onShapeFocus(event: FocusEvent, shapeIndex: number): void {
+    if (shouldSelectShapeOnFocus(event, readonly, shapeIndex, selectedShapeIndex)) {
+      onSelectShape?.({ shapeIndex })
+    }
   }
 
   /** Selects a shape from the keyboard; Enter starts text editing when relevant. */
@@ -1314,6 +1549,17 @@
     }
     onSelectShape?.({ shapeIndex })
     if (action === 'edit') onEditShape?.({ shapeIndex })
+    else if (slide.shapes[shapeIndex]?.kind === 'chart' && (event.key === 'Enter' || event.key === ' ')) {
+      onEditChart?.({ slideId: slide.id, shapeIndex })
+    }
+  }
+
+  /** Assistive technology can activate a button without a pointer-down event. */
+  function onShapeClick(event: MouseEvent, shapeIndex: number, isTextBox = false): void {
+    if (readonly || event.detail !== 0 || event.target !== event.currentTarget) return
+    onSelectShape?.({ shapeIndex })
+    if (isTextBox) onEditShape?.({ shapeIndex })
+    else if (slide.shapes[shapeIndex]?.kind === 'chart') onEditChart?.({ slideId: slide.id, shapeIndex })
   }
 
   /** Converts a pointer coordinate into clamped slide EMUs. */
@@ -1386,12 +1632,19 @@
   }
 
   /** Escape while editing exits text-edit mode but keeps the shape selected. */
-  function onEditKeydown(event: KeyboardEvent): void {
+  async function onEditKeydown(event: KeyboardEvent): Promise<void> {
     if (event.key !== 'Escape' || event.isComposing) return
     event.preventDefault()
     const target = event.currentTarget as HTMLTextAreaElement
+    if (cellAddress(target)) {
+      target.blur()
+      return
+    }
+    const wrapper = target.closest<HTMLElement>('.text-box-container')
     onEditShape?.({ shapeIndex: null })
     target.blur()
+    await tick()
+    if (wrapper?.isConnected && wrapper.getAttribute('role') === 'button') wrapper.focus()
   }
 
   /** Reference to the textarea of the text box currently being edited. */
@@ -1400,9 +1653,72 @@
   // Focus the edited text box's textarea as soon as it mounts.
   $effect(() => {
     if (editingShapeIndex !== null && editBoxTextarea) {
-      editBoxTextarea.focus()
+      const textarea = editBoxTextarea
+      untrack(() => textarea.focus())
+      const syncSelection = (): void => {
+        if (document.activeElement === textarea && compositionEdit?.textarea !== textarea) updateTextSelection(textarea)
+      }
+      document.addEventListener('selectionchange', syncSelection)
+      return () => document.removeEventListener('selectionchange', syncSelection)
     }
   })
+
+  $effect(() => {
+    const textarea = cellTextarea
+    if (!textarea) return
+    const syncSelection = (): void => {
+      if (document.activeElement === textarea && compositionEdit?.textarea !== textarea) updateTextSelection(textarea)
+    }
+    document.addEventListener('selectionchange', syncSelection)
+    return () => document.removeEventListener('selectionchange', syncSelection)
+  })
+
+  /** The textarea's value update can move its selection to the end. */
+  export function captureCellHistorySelection(): (() => void) | undefined {
+    const textarea = cellTextarea
+    if (!textarea || textSelection?.textarea !== textarea) return undefined
+
+    const { start, end } = textareaRange(textarea)
+    const direction = textarea.selectionDirection
+    return () => {
+      if (cellTextarea !== textarea || !textarea.isConnected) return
+      const { length } = textarea.value
+      textarea.setSelectionRange(Math.min(start, length), Math.min(end, length), direction)
+      updateTextSelection(textarea)
+    }
+  }
+
+  export function clearCellFormattingTarget(): void {
+    cellTextarea?.blur()
+    if (textSelection?.textarea === cellTextarea) textSelection = null
+    if (typingFormat?.textarea === cellTextarea) typingFormat = null
+    cellTextarea = null
+  }
+
+  // An undo, redo or another edit can replace the textarea value. Refresh only
+  // when it still owns focus so a stale range cannot target different text.
+  $effect(() => {
+    void draftRevision
+    void slide.shapes
+    const textarea = document.activeElement === cellTextarea ? cellTextarea : editBoxTextarea
+    if (textarea && document.activeElement === textarea && compositionEdit?.textarea !== textarea) {
+      untrack(() => updateTextSelection(textarea))
+    }
+  })
+
+  export function resetTextTypingFormat(): void {
+    typingFormat = null
+  }
+
+  /** Names a chart using the information available to its audience. */
+  function chartAccessibleLabel(chart: ChartShapeSnapshot, readonly: boolean): string {
+    const subject = chart.title?.trim() || chart.data.value.series
+      .map((series) => series.name.trim())
+      .filter(Boolean)
+      .join(', ')
+    const label = `${chart.chartType[0].toUpperCase()}${chart.chartType.slice(1)} chart${subject ? `: ${subject}` : ''}`
+    return readonly ? label : `${label}. Activate to edit chart data`
+  }
 
   /** Builds a stable cache key for a chart shape. */
   function chartKey(shapeIndex: number, chart: ChartShapeSnapshot): string {
@@ -1445,6 +1761,60 @@
   }
 </script>
 
+{#snippet formattedRun(run: RunDto, paragraph: ParagraphDto)}
+  <span class={runClass(run)} style:font-size={runFontSize(run)} style:font-family={runFont(run, paragraph)} style:color={runColor(run)}>{run.text}</span>
+{/snippet}
+
+{#snippet formattedListMarker(marker: string, first: RunDto | undefined, paragraph: ParagraphDto)}
+  <span class="list-marker" class:bold={first?.bold} class:italic={first?.italic}
+    style:font-size={first && runFontSize(first)} style:font-family={first && runFont(first, paragraph)}
+    style:color={first && runColor(first)}><span>{marker}&nbsp;</span></span>
+{/snippet}
+
+{#snippet formattedText(paragraphs: ParagraphDto[], fallbackAlign: string = 'left', tableCell = false)}
+  {@const markers = paragraphListMarkers(paragraphs)}
+  {#each paragraphs as paragraph, pIndex}
+    {@const first = paragraph.runs.find(run => run.text.length > 0)}
+    {@const marker = markers[pIndex]}
+    {@const customStops = tableCell ? paragraph.style.tabStops ?? [] : []}
+    {@const tabbed = tableCell && paragraph.runs.some(({ text }) => text.includes('\t'))}
+    <p
+      class={`formatted-paragraph ${readonlyParagraphClass(paragraph.style, pIndex)}`}
+      style:font-family={paragraphFont(paragraph)}
+      style:margin-left={paragraphIndent(paragraph.style.indentLevel)}
+      style:text-align={paragraph.style.alignment ?? fallbackAlign}
+      style:padding-left={marker ? `${marker.length + 0.75}ch` : undefined}
+      style:line-height={tableCell ? spacingCss(paragraph.style.lineSpacing, true) : undefined}
+      style:min-height={tableCell && paragraph.style.lineSpacing ? '1lh' : undefined}
+      style:padding-block-start={tableCell ? spacingCss(paragraph.style.spaceBefore) : undefined}
+      style:padding-block-end={tableCell ? spacingCss(paragraph.style.spaceAfter) : undefined}
+      style:tab-size={tableCell && paragraph.style.defaultTabSize && paragraph.style.defaultTabSize > 0 ? toPx(paragraph.style.defaultTabSize) : undefined}
+    >
+      {#if tabbed}
+        {#each tabbedRunLines(paragraph.runs) as fields, lineIndex}
+          {#if fields.length > 1}
+            <span class="tab-line" use:layoutTabFields={{ stops: customStops, defaultTabSize: paragraph.style.defaultTabSize, fieldCount: fields.length }}>
+              {#if marker && lineIndex === 0}{@render formattedListMarker(marker, first, paragraph)}{/if}{#each fields as field, index}
+                {#if index > 0}<span class="tab-separator">{'\t'}</span>{/if}<span data-tab-field class="tab-field"><span class="tab-prefix">{#each field.beforeDecimal as run}{@render formattedRun(run, paragraph)}{/each}</span>{#each field.afterDecimal as run}{@render formattedRun(run, paragraph)}{/each}</span>
+              {/each}
+            </span>
+          {:else}
+            <span class="tab-plain-line">
+              {#if marker && lineIndex === 0}{@render formattedListMarker(marker, first, paragraph)}{/if}{#each [...fields[0].beforeDecimal, ...fields[0].afterDecimal] as run}
+                {@render formattedRun(run, paragraph)}
+              {/each}
+            </span>
+          {/if}
+        {/each}
+      {:else}
+        {#if marker}{@render formattedListMarker(marker, first, paragraph)}{/if}{#each paragraph.runs as run}
+          {@render formattedRun(run, paragraph)}
+        {/each}
+      {/if}
+    </p>
+  {/each}
+{/snippet}
+
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 <div
   class="canvas-footprint"
@@ -1483,6 +1853,7 @@
   {#each slide.shapes as shape, shapeIndex}
     {#if shape.kind === 'text_box'}
       {@const textBox = shape.value as TextBoxSnapshot}
+      {@const paragraphs = textBoxParagraphs(shapeIndex, textBox.paragraphs)}
       {@const frame = liveFrame(shapeIndex, textBox.frame) ?? textBox.frame}
       {@const isEditing = !readonly && shapeIndex === editingShapeIndex}
       {@const interactive = isInteractiveShape(shapeIndex)}
@@ -1503,48 +1874,56 @@
         style:transform={buildStateFor(shapeIndex)?.transform}
         style:transition={buildStateFor(shapeIndex)?.transition}
         onpointerdown={(event) => onShapePointerDown(event, shapeIndex)}
+        onfocus={(event) => onShapeFocus(event, shapeIndex)}
         onkeydown={(event) => onShapeKeydown(event, shapeIndex, true)}
+        onclick={(event) => onShapeClick(event, shapeIndex, true)}
         ondblclick={() => onTextBoxDblClick(shapeIndex)}
         oncontextmenu={(event) => handleShapeContextMenu(event, textBox.id, shapeIndex)}
         tabindex={readonly || isEditing ? -1 : 0}
-        role={isEditing ? 'group' : 'button'}
-        aria-label="Text box"
+        role={readonly ? undefined : isEditing ? 'group' : 'button'}
+        aria-label={readonly ? undefined : `Text box: ${textFromParagraphs(paragraphs).trim().replace(/\s+/g, ' ').slice(0, 120) || 'Empty'}`}
       >
         {#if isEditing}
-          <div class="text-box-editor">
-            <div class="text-box-overlay" style={editorTypography(textBox.paragraphs)} aria-hidden="true">
-              {@html textBoxOverlay(shapeIndex, textBox.paragraphs)}
+          {@const typography = editorTypography(paragraphs)}
+          {#key `${slide.id}:${textBox.id ?? shapeIndex}`}
+            <div class="text-box-editor">
+              <div class="text-box-readonly text-box-edit-preview" aria-hidden="true">
+                {@render formattedText(paragraphs)}
+              </div>
+              <div class="text-box-overlay" style={typography.style} style:--list-marker-color={defaultTextColor} aria-hidden="true">
+                {#each textBoxOverlay(shapeIndex, paragraphs) as line}
+                  <div class="text-box-overlay-line">
+                    {#if line.marker}<span class="editor-list-marker"><span>{line.marker}</span></span>{/if}{@html line.html || '&nbsp;'}
+                  </div>
+                {/each}
+              </div>
+              <textarea
+                class="text-box"
+                style={typography.style}
+                style:color={typography.color}
+                bind:this={editBoxTextarea}
+                data-slide-id={slide.id}
+                data-shape-index={shapeIndex}
+                value={textBoxValue(shapeIndex, paragraphs)}
+                onbeforeinput={(event) => handleBeforeInput(event, shapeIndex)}
+                oninput={(event) => handleInput(event, shapeIndex)}
+                oncompositionstart={(event) => startComposition(event, shapeIndex)}
+                oncompositionend={(event) => finishComposition(event.currentTarget, shapeIndex)}
+                onfocus={(event) => updateTextSelection(event.currentTarget)}
+                onselect={(event) => updateTextSelection(event.currentTarget, compositionEdit?.textarea === event.currentTarget)}
+                onkeyup={(event) => updateTextSelection(event.currentTarget, compositionEdit?.textarea === event.currentTarget)}
+                onpointerup={(event) => updateTextSelection(event.currentTarget, compositionEdit?.textarea === event.currentTarget)}
+                onscroll={syncScroll}
+                onkeydown={onEditKeydown}
+                oncontextmenu={(event) => handleContextMenu(event, shapeIndex)}
+                onblur={(event) => handleBlur(event, shapeIndex)}
+                aria-label="Editable text box"
+              ></textarea>
             </div>
-            <textarea
-              class="text-box"
-              style={editorTypography(textBox.paragraphs)}
-              style:color={textBox.paragraphs[0]?.runs[0] ? runColor(textBox.paragraphs[0].runs[0]) : undefined}
-              bind:this={editBoxTextarea}
-              data-slide-id={slide.id}
-              data-shape-index={shapeIndex}
-              value={textBoxValue(shapeIndex, textBox.paragraphs)}
-              oninput={(event) => handleInput(event, shapeIndex)}
-              onscroll={syncScroll}
-              onkeydown={onEditKeydown}
-              oncontextmenu={(event) => handleContextMenu(event, shapeIndex)}
-              onblur={(event) => {
-                handleBlur(event, shapeIndex)
-                const cleared = { ...liveText }
-                delete cleared[shapeIndex]
-                liveText = cleared
-              }}
-              aria-label="Editable text box"
-            ></textarea>
-          </div>
+          {/key}
         {:else}
           <div class="text-box-readonly">
-            {#each textBox.paragraphs as paragraph, pIndex}
-              <p class={readonlyParagraphClass(paragraph.style, pIndex)} style:font-family={paragraphFont(paragraph)}>
-                {#each paragraph.runs as run}
-                  <span class={runClass(run)} style:font-size={runFontSize(run)} style:font-family={runFont(run, paragraph)} style:color={runColor(run)}>{run.text}</span>
-                {/each}
-              </p>
-            {/each}
+            {@render formattedText(paragraphs)}
           </div>
         {/if}
       </div>
@@ -1552,7 +1931,7 @@
       {@const obj = shape.value as PassthroughSnapshot}
       {@const passthroughIndex = slide.shapes.filter((s, i) => s.kind === 'passthrough' && i < shapeIndex).length}
       {@const interactive = isInteractiveShape(shapeIndex)}
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_tabindex -->
       <div
         class="passthrough"
         class:build-shape={buildStateFor(shapeIndex) !== undefined}
@@ -1560,11 +1939,13 @@
         class:draggable={interactive}
         data-shape-id={obj.id}
         onpointerdown={(event) => onShapePointerDown(event, shapeIndex)}
+        onfocus={(event) => onShapeFocus(event, shapeIndex)}
         onkeydown={(event) => onShapeKeydown(event, shapeIndex)}
+        onclick={(event) => onShapeClick(event, shapeIndex)}
         oncontextmenu={(event) => handleShapeContextMenu(event, obj.id, shapeIndex)}
         tabindex={readonly ? -1 : 0}
-        role="button"
-        aria-label="Preserved object"
+        role={readonly ? 'img' : 'button'}
+        aria-label={`Preserved object: ${obj.label}`}
         style:left={obj.frame ? toPx(liveFrame(shapeIndex, obj.frame)?.x ?? obj.frame.x) : undefined}
         style:top={obj.frame ? toPx(liveFrame(shapeIndex, obj.frame)?.y ?? obj.frame.y) : `${1 + passthroughIndex * 0.5}rem`}
         style:right={obj.frame ? undefined : '1rem'}
@@ -1579,11 +1960,13 @@
       </div>
     {:else if shape.kind === 'image'}
       {@const image = shape.value as ImageShapeSnapshot}
+      {@const description = image.altText?.trim()}
       {@const entry = media?.[image.mediaRef]}
       {@const frame = liveFrame(shapeIndex, image.transform.frame) ?? image.transform.frame}
       {@const rotation = image.transform.rotation}
       {@const interactive = isInteractiveShape(shapeIndex)}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Only the editable button is in the tab order.) -->
       <div
         class="image-container"
         class:build-shape={buildStateFor(shapeIndex) !== undefined}
@@ -1591,11 +1974,13 @@
         class:draggable={interactive}
         data-shape-id={image.id}
         onpointerdown={(event) => onShapePointerDown(event, shapeIndex)}
+        onfocus={(event) => onShapeFocus(event, shapeIndex)}
         onkeydown={(event) => onShapeKeydown(event, shapeIndex)}
+        onclick={(event) => onShapeClick(event, shapeIndex)}
         oncontextmenu={(event) => handleShapeContextMenu(event, image.id, shapeIndex)}
         tabindex={readonly ? -1 : 0}
-        role="button"
-        aria-label="Image"
+        role={readonly ? 'img' : 'button'}
+        aria-label={description && !readonly ? `Image: ${description}` : description || 'Image'}
         style:left={toPx(frame.x)}
         style:top={toPx(frame.y)}
         style:width={toPx(frame.width)}
@@ -1622,7 +2007,7 @@
       {@const frame = liveFrame(shapeIndex, geometric.transform.frame) ?? geometric.transform.frame}
       {@const rotation = geometric.transform.rotation}
       {@const interactive = isInteractiveShape(shapeIndex)}
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_tabindex -->
       <div
         class="geometric-container"
         class:build-shape={buildStateFor(shapeIndex) !== undefined}
@@ -1630,11 +2015,13 @@
         class:draggable={interactive}
         data-shape-id={geometric.id}
         onpointerdown={(event) => onShapePointerDown(event, shapeIndex)}
+        onfocus={(event) => onShapeFocus(event, shapeIndex)}
         onkeydown={(event) => onShapeKeydown(event, shapeIndex)}
+        onclick={(event) => onShapeClick(event, shapeIndex)}
         oncontextmenu={(event) => handleShapeContextMenu(event, geometric.id, shapeIndex)}
         tabindex={readonly ? -1 : 0}
-        role="button"
-        aria-label="Shape"
+        role={readonly ? 'img' : 'button'}
+        aria-label={`Shape: ${typeof geometric.geometry === 'string' ? geometric.geometry.replaceAll('_', ' ') : 'rounded rectangle'}`}
         style:left={toPx(frame.x)}
         style:top={toPx(frame.y)}
         style:width={toPx(frame.width)}
@@ -1661,7 +2048,9 @@
         class:draggable={interactive}
         data-shape-id={table.id}
         onpointerdown={(event) => onShapePointerDown(event, shapeIndex)}
+        onfocus={(event) => onShapeFocus(event, shapeIndex)}
         onkeydown={(event) => onShapeKeydown(event, shapeIndex)}
+        onclick={(event) => onShapeClick(event, shapeIndex)}
         oncontextmenu={(event) => handleShapeContextMenu(event, table.id, shapeIndex)}
         tabindex="-1"
         role="group"
@@ -1682,6 +2071,11 @@
             {@const ctop = rowY[rowIndex] ?? 0}
             {@const cwidth = table.columnWidths[colIndex] ?? 0}
             {@const cheight = row.height}
+            {@const paragraphs = cellParagraphs(shapeIndex, rowIndex, colIndex, cell, isHeader)}
+            {@const textarea = cellTextarea?.dataset.slideId === slide.id &&
+              cellTextarea.dataset.shapeIndex === String(shapeIndex) &&
+              cellTextarea.dataset.row === String(rowIndex) && cellTextarea.dataset.col === String(colIndex)
+              ? cellTextarea : null}
             <div
               class="table-cell"
               style:left={toPx(cleft)}
@@ -1689,28 +2083,41 @@
               style:width={toPx(cwidth)}
               style:height={toPx(cheight)}
               style:background-color={cellBackground(cell, isHeader)}
-              style:font-weight={isHeader ? 'bold' : undefined}
               style={cellBorders(cell, table.defaultBorders)}
             >
-              {#if readonly}
-                <div class="table-cell-text" style:text-align={cellTextAlign(cell.align)}>
-                  {cell.text}
-                </div>
-              {:else}
+              {#if !readonly}
+                {@const typography = textarea ? editorTypography(paragraphs, cell.align) : undefined}
                 <textarea
                   class="table-cell-input"
+                  readonly={lockCellEditing}
                   data-slide-id={slide.id}
                   data-shape-index={shapeIndex}
                   data-row={rowIndex}
                   data-col={colIndex}
-                  style:text-align={cellTextAlign(cell.align)}
-                  value={cellValue(shapeIndex, rowIndex, colIndex, cell.text)}
-                  onfocus={() => onCellFocus?.({ shapeIndex, row: rowIndex, col: colIndex })}
-                  oninput={(event) => queueCellText(event, shapeIndex, rowIndex, colIndex, cell.text)}
-                  onblur={() => { void flushEdits().catch(() => {}) }}
+                  style={typography?.style}
+                  style:color={typography?.color}
+                  value={editingValue(textarea, paragraphs)}
+                  onfocus={(event) => {
+                    onSelectShape?.({ shapeIndex })
+                    cellTextarea = event.currentTarget
+                    updateTextSelection(event.currentTarget)
+                    onCellFocus?.({ shapeIndex, row: rowIndex, col: colIndex })
+                  }}
+                  onbeforeinput={(event) => handleBeforeInput(event, shapeIndex)}
+                  oninput={(event) => handleInput(event, shapeIndex)}
+                  oncompositionstart={(event) => startComposition(event, shapeIndex)}
+                  oncompositionend={(event) => finishComposition(event.currentTarget, shapeIndex)}
+                  onselect={(event) => updateTextSelection(event.currentTarget, compositionEdit?.textarea === event.currentTarget)}
+                  onkeyup={(event) => updateTextSelection(event.currentTarget, compositionEdit?.textarea === event.currentTarget)}
+                  onpointerup={(event) => updateTextSelection(event.currentTarget, compositionEdit?.textarea === event.currentTarget)}
+                  onkeydown={onEditKeydown}
+                  onblur={(event) => handleBlur(event, shapeIndex)}
                   aria-label={`Cell row ${rowIndex + 1} column ${colIndex + 1}`}
                 ></textarea>
               {/if}
+              <div class="table-cell-text" aria-hidden={!readonly}>
+                {@render formattedText(paragraphs, cell.align, true)}
+              </div>
             </div>
           {/each}
         {/each}
@@ -1721,6 +2128,7 @@
       {@const rotation = chart.transform.rotation}
       {@const interactive = isInteractiveShape(shapeIndex)}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Only the editable button is in the tab order.) -->
       <div
         class="chart-container"
         class:chart-readonly={readonly}
@@ -1729,7 +2137,9 @@
         class:draggable={interactive}
         data-shape-id={chart.id}
         onpointerdown={(event) => onShapePointerDown(event, shapeIndex)}
+        onfocus={(event) => onShapeFocus(event, shapeIndex)}
         onkeydown={(event) => onShapeKeydown(event, shapeIndex)}
+        onclick={(event) => onShapeClick(event, shapeIndex)}
         oncontextmenu={(event) => handleShapeContextMenu(event, chart.id, shapeIndex)}
         tabindex={readonly ? -1 : 0}
         style:left={toPx(frame.x)}
@@ -1741,8 +2151,8 @@
         style:transform={chartTransform(rotation, shapeIndex)}
         style:transition={buildStateFor(shapeIndex)?.transition}
         ondblclick={() => !readonly && onEditChart?.({ slideId: slide.id, shapeIndex })}
-        role="button"
-        aria-label={chart.title ? `Chart: ${chart.title}` : 'Chart'}
+        role={readonly ? 'img' : 'button'}
+        aria-label={chartAccessibleLabel(chart, readonly)}
       >
         {#await chartSvg(shapeIndex, chart)}
           <div class="chart-loading">Loading chart…</div>
@@ -1857,7 +2267,7 @@
     flex-shrink: 0;
   }
   .canvas.high-contrast .text-box,
-  .canvas.high-contrast .table-cell-input,
+  .canvas.high-contrast .table-cell-input:focus,
   .canvas.high-contrast .table-cell-text {
     color: #ffffff;
   }
@@ -1960,6 +2370,18 @@
     width: 100%;
     height: 100%;
   }
+  .text-box-edit-preview {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+  .text-box-editor:focus-within .text-box-edit-preview,
+  .text-box-editor:not(:focus-within) .text-box-overlay {
+    visibility: hidden;
+  }
+  .text-box-editor:not(:focus-within) .text-box {
+    opacity: 0;
+  }
   .text-box-overlay {
     position: absolute;
     top: 0;
@@ -1983,6 +2405,19 @@
   .text-box-overlay :global(.misspelled) {
     text-decoration: underline wavy #d00;
     text-decoration-skip-ink: none;
+  }
+  .text-box-overlay-line {
+    position: relative;
+    min-height: 1.3em;
+  }
+  .editor-list-marker {
+    position: relative;
+  }
+  .editor-list-marker span {
+    position: absolute;
+    right: 0.5ch;
+    color: var(--list-marker-color);
+    white-space: nowrap;
   }
   .text-box {
     position: relative;
@@ -2009,9 +2444,21 @@
     height: 100%;
     padding: 0.25rem;
     box-sizing: border-box;
+    overflow: hidden;
   }
-  .text-box-readonly p {
+  .formatted-paragraph {
     margin: 0 0 0.5rem;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    min-height: 1em;
+  }
+  .list-marker {
+    position: relative;
+  }
+  .list-marker span {
+    position: absolute;
+    right: 0;
+    white-space: nowrap;
   }
   .bold {
     font-weight: bold;
@@ -2020,10 +2467,13 @@
     font-style: italic;
   }
   .underline {
-    text-decoration: underline;
+    text-decoration-line: underline;
   }
   .strikethrough {
-    text-decoration: line-through;
+    text-decoration-line: line-through;
+  }
+  .underline.strikethrough {
+    text-decoration-line: underline line-through;
   }
   .superscript {
     vertical-align: super;
@@ -2036,45 +2486,45 @@
   .code {
     font-family: 'Courier New', monospace;
   }
-  .text-box-readonly p.heading-1 {
+  .formatted-paragraph.heading-1 {
     font-size: 2em;
     font-weight: bold;
   }
-  .text-box-readonly p.heading-2 {
+  .formatted-paragraph.heading-2 {
     font-size: 1.5em;
     font-weight: bold;
   }
-  .text-box-readonly p.heading-3 {
+  .formatted-paragraph.heading-3 {
     font-size: 1.25em;
     font-weight: bold;
   }
-  .text-box-readonly p.heading-4 {
+  .formatted-paragraph.heading-4 {
     font-size: 1.1em;
     font-weight: bold;
   }
-  .text-box-readonly p.heading-5 {
+  .formatted-paragraph.heading-5 {
     font-size: 1em;
     font-weight: bold;
   }
-  .text-box-readonly p.heading-6 {
+  .formatted-paragraph.heading-6 {
     font-size: 0.9em;
     font-weight: bold;
   }
-  .text-box-readonly p.blockquote {
+  .formatted-paragraph.blockquote {
     font-style: italic;
     border-left: 3px solid #ccc;
     padding-left: 0.5rem;
     margin-left: 0;
   }
-  .text-box-readonly p.code-block {
+  .formatted-paragraph.code-block {
     font-family: 'Courier New', monospace;
     background: #f5f5f5;
     padding: 0.25rem;
   }
-  .text-box-readonly p.code-step-active {
+  .formatted-paragraph.code-step-active {
     background: #fff3cd;
   }
-  .text-box-readonly p.code-step-dimmed {
+  .formatted-paragraph.code-step-dimmed {
     opacity: 0.4;
   }
   .passthrough {
@@ -2124,28 +2574,79 @@
     overflow: hidden;
   }
   .table-cell-input {
+    position: absolute;
+    inset: 0;
+    box-sizing: border-box;
     width: 100%;
     height: 100%;
     border: none;
     background: transparent;
     resize: none;
-    padding: 0.1rem 0.2rem;
+    padding: 0.1rem 4px;
     font-family: inherit;
-    font-size: 0.85rem;
-    line-height: 1.2;
+    font-size: 11pt;
+    line-height: 1.25;
     outline: none;
+  }
+  .table-cell-input:not(:focus) {
+    -webkit-text-fill-color: transparent;
+    text-decoration: none !important;
+    scrollbar-width: none;
+  }
+  .table-cell-input:focus + .table-cell-text {
+    visibility: hidden;
   }
   .table-cell-input:focus {
     outline: 1px solid #0070c0;
+    outline-offset: -1px;
   }
   .table-cell-text {
+    box-sizing: border-box;
+    pointer-events: none;
     width: 100%;
     height: 100%;
-    padding: 0.1rem 0.2rem;
-    font-size: 0.85rem;
-    line-height: 1.2;
+    padding: 0.1rem 4px;
+    font-size: 11pt;
+    line-height: 1.25;
     white-space: pre-wrap;
     overflow: hidden;
+  }
+  .table-cell-text .formatted-paragraph {
+    margin-bottom: 0;
+    tab-size: 0.5in;
+  }
+  .table-cell-input {
+    tab-size: 0.5in;
+  }
+  .tab-line {
+    display: block;
+    white-space: pre;
+    min-height: 1lh;
+  }
+  .tab-plain-line {
+    display: block;
+    min-height: 1lh;
+  }
+  .tab-field,
+  .tab-prefix {
+    display: inline-block;
+  }
+  .tab-field:global([data-wrap]) {
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+  .tab-field:global([data-wrap]) .tab-prefix {
+    display: inline;
+  }
+  .tab-field:global([data-wrap="new-line"]) {
+    display: block;
+  }
+  .tab-separator {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
   .chart-container {
     position: absolute;

@@ -7,6 +7,145 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### File safety during integration
+
+- On Windows, saving a PPTX releases the write handle so other programs
+  can reopen the presentation for reading while it remains in the editor.
+- Opening an ODP through a symbolic link protects the original export
+  destination even when the link is later changed.
+
+### Fixed in Wave 37
+
+- ODP export now keeps gaps before and after table paragraphs that
+  were entered as percentages. Other readers see fixed margins.
+  LibreOffice Impress can retain the default tab interval with or
+  without custom stops. Unfilled cells stay transparent in Impress.
+  See the [Wave 37 sprint record](docs/sprint-records/wave-37.md).
+
+### Fixed in Wave 36
+
+- Editing a PPTX table now keeps explicit line spacing, space before and
+  after paragraphs, the default tab interval and custom tab stops across
+  the table. The **Text** inspector can change these values and insert a
+  tab. See the [Wave 36 sprint record](docs/sprint-records/wave-36.md).
+
+### Fixed in Wave 35
+
+- Editing a table now preserves supported mixed text styles, paragraph
+  alignment and line breaks in PPTX and ODP. Select text in a cell to
+  change its formatting. Presenter and exports show the styled text.
+  See the [Wave 35 sprint record](docs/sprint-records/wave-35.md).
+- Presenter fits the whole slide beside the notes panel in the default
+  window and displays light notes on a dark background. The audience view
+  also scales to its available space.
+
+### Fixed in Wave 34
+
+- Save and Save As now give speaker notes a separate theme file when they
+  share one with a slide master. This fixes a PowerPoint repair prompt
+  even when the deck has no edits. Generated test decks use separate
+  themes as well. See the [Wave 34 sprint record](docs/sprint-records/wave-34.md).
+
+### Added in Wave 33
+
+- The Text panel sets font family, point size, color, paragraph alignment,
+  bullets, numbering and indentation for a selection or a whole text box.
+  Paragraph alignment carries through PPTX, ODP, Presenter and export.
+- Saving a PPTX checks for outside changes before replacing the file.
+  Cancel keeps edits open. Save a Copy keeps the external version intact.
+  See the [Wave 33 sprint record](docs/sprint-records/wave-33.md).
+
+### Fixed in Wave 33
+
+- Moving an ordinary text box now persists through PPTX save and reopen.
+  Interrupted drags are cancelled. A drop that would hide the entire shape
+  is rejected.
+- Choosing JetBrains Mono no longer switches on inline code after a native
+  save and reopen. Heading, quote, code block and stepped range settings
+  also survive the native round trip.
+
+### Fixed in Wave 32
+
+- Chart accessibility labels now include the chart type and title or series
+  names. In Presenter and Audience, slide text is readable as paragraphs and
+  charts and shapes are exposed as images.
+  See the [Wave 32 sprint record](docs/sprint-records/wave-32.md).
+
+### Fixed in Wave 31
+
+- Place text boxes and shapes with the keyboard. Canvas focus now follows
+  shape selection, and keyboard and accessibility activation can open the
+  chart editor. Thumbnails report slide numbers and the current slide.
+- Navigate the Export menu and inspector with the keyboard. Presenter
+  shortcuts leave focused controls and VoiceOver key combinations alone.
+  See the [Wave 31 sprint record](docs/sprint-records/wave-31.md).
+
+### Added in Wave 30
+
+- Open ODP in the desktop app and save it as an editable PPTX. Export a
+  separate ODP copy after reviewing known conversion losses.
+- PNG and PDF exports report the requested and substituted primary font
+  families when the bundled rasterizer uses a different family.
+
+### Fixed in Wave 30
+
+- PPTX preview and export use inherited text placeholder positions and solid
+  backgrounds where supported. See the [Wave 30 sprint record](docs/sprint-records/wave-30.md).
+
+### Added in Wave 29
+
+- Apply inline formats to selected characters across differently styled runs
+  and paragraphs. Typing and paste preserve surrounding styles, and a
+  formatting action has its own undo step.
+
+### Fixed in Wave 29
+
+- PPTX save and reopen preserve spaces between formatted runs and native line
+  breaks. PNG and PDF render bold and italic with offline font faces. See the
+  [Wave 29 sprint record](docs/sprint-records/wave-29.md).
+- The macOS Edit menu provides standard clipboard commands for the active
+  field, including Paste.
+
+### Added in Wave 28
+
+- Duplicate a slide from the slide list as an independently editable copy,
+  with undo and redo.
+- Edit or clear image alt text in the Style inspector. Image descriptions
+  are exposed to assistive technology and saved in PPTX. See the
+  [Wave 28 sprint record](docs/sprint-records/wave-28.md).
+
+### Fixed in Wave 27
+
+- Rich-text speaker notes retain typed edits and store supported formatting and
+  line breaks in the PPTX notes body. Packaged macOS checks verified save,
+  reopen, and forced-quit recovery. Presenter shows the current text.
+- A successful save retires the snapshot used to restore that deck. Failed or
+  cancelled saves preserve recovery. Packaged macOS testing verified that a
+  successful save cleared the prompt on the next launch. See the
+  [Wave 27 recovery results](docs/sprint-records/wave-27.md#packaged-recovery-prompt-results).
+
+### Fixed in Wave 26
+
+- PNG and PDF exports wrap body text to its text box width using the bundled
+  fonts. Regression tests check styled continuation lines, text bounds, and
+  adjacent images in both formats. See the [Wave 26 sprint record](docs/sprint-records/wave-26.md).
+
+### Fixed in Wave 25
+
+- PNG and PDF export now scale the slide to the output dimensions and use
+  bundled fonts for rasterized text. Both formats have pixel tests for visible
+  text and embedded images, and passed the classroom content checks on a
+  packaged macOS build. See the [Wave 25 sprint record](docs/sprint-records/wave-25.md).
+
+### Wave 24 macOS qualification
+
+- The packaged app recovered title and table edits after a forced quit. Saves
+  denied by directory permissions or a full disk preserved the original PPTX
+  and could be retried after clearing the error.
+- The run found issues with rich-note input, recovery snapshot retirement, and
+  blank PNG/PDF export. The Wave 23 thumbnail omission did not recur on the tested Mac.
+  See the [Wave 24 sprint record](docs/sprint-records/wave-24.md).
+
 ### Added — Wave 23 (reliable editing and modest-hardware readiness)
 
 - Save and Save As have separate behavior; document status and unsaved-work

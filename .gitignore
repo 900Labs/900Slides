@@ -6,6 +6,9 @@ target/
 node_modules/
 dist/
 
+# Python test caches
+__pycache__/
+
 # Tauri
 apps/desktop/src-tauri/target/
 
@@ -25,3 +28,6 @@ Thumbs.db
 
 # Local agent reminders (never commit; private process notes)
 .agent-reminders.md
+
+# Local internal wiki (never commit)
+/wiki/

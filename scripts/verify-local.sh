@@ -25,6 +25,12 @@ cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
+echo "==> Synthetic PPTX fixture tests"
+python3 -B scripts/test_generate_perf_fixtures.py
+
+echo "==> PR privacy checker tests"
+python3 -B scripts/test_pr_privacy.py
+
 echo "==> Public-release gate"
 ./scripts/verify-public-release.sh
 

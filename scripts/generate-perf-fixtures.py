@@ -237,8 +237,9 @@ def build_parts(workload):
                       f'<p:cSld><p:spTree>{GROUP}</p:spTree></p:cSld>{colors}'
                       '<p:notesStyle/></p:notesMaster>', 'notesMaster')
     add('ppt/notesMasters/_rels/notesMaster1.xml.rels', rels([
-        ('rTheme', R + '/theme', '../theme/theme1.xml')]))
+        ('rTheme', R + '/theme', '../theme/theme2.xml')]))
     add('ppt/theme/theme1.xml', theme(), CT + 'theme+xml')
+    add('ppt/theme/theme2.xml', theme(), CT + 'theme+xml')
 
     for i in range(1, image_count + 1):
         add(f'ppt/media/image{i}.png', png(image_width, image_height, i))
@@ -336,6 +337,25 @@ def validate(path, workload):
                         target = posixpath.normpath(posixpath.join(parent, relation.attrib['Target']))
                         if relation.attrib.get('TargetMode') == 'External' or target not in names:
                             raise ValueError(f'External or missing relationship: {name} -> {target}')
+
+        def master_theme(master):
+            folder = f'ppt/{master}s'
+            rel_path = f'{folder}/_rels/{master}1.xml.rels'
+            root = ET.fromstring(package.read(rel_path))
+            matches = [rel for rel in root if rel.get('Type') == R + '/theme']
+            if len(matches) != 1 or matches[0].get('TargetMode', 'Internal') != 'Internal':
+                raise ValueError(f'Expected one internal theme relationship: {rel_path}')
+            return posixpath.normpath(posixpath.join(folder, matches[0].attrib['Target']))
+
+        slide_theme = master_theme('slideMaster')
+        notes_theme = master_theme('notesMaster')
+        if slide_theme == notes_theme or package.read(slide_theme) != package.read(notes_theme):
+            raise ValueError('Slide and notes masters must use distinct matching theme parts')
+        types = ET.fromstring(package.read('[Content_Types].xml'))
+        overrides = {item.get('PartName'): item.get('ContentType') for item in types
+                     if item.tag.endswith('}Override')}
+        if any(overrides.get('/' + name) != CT + 'theme+xml' for name in (slide_theme, notes_theme)):
+            raise ValueError('Missing theme content type override')
         for i in range(1, count + 1):
             root = ET.fromstring(package.read(f'ppt/slides/slide{i}.xml'))
             tree = root.find('p:cSld/p:spTree', namespaces)

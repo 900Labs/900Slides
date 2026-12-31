@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import { modalFocus } from './lib/modalFocus.js'
   import type {
     CategorySeriesDto,
     ChartDataDto,
@@ -36,7 +37,7 @@
   /** Editable local copy of the chart title. */
   let title = $state(untrack(() => chart.title ?? ''))
   /** Editable local copy of the chart data. */
-  let data = $state<ChartDataDto>(untrack(() => structuredClone(chart.data)))
+  let data = $state<ChartDataDto>(untrack(() => structuredClone($state.snapshot(chart.data))))
 
   const CHART_TYPES: ChartTypeDto[] = ['bar', 'column', 'line', 'area', 'pie', 'scatter']
 
@@ -312,7 +313,7 @@
   }
 </script>
 
-<div class="overlay" role="dialog" aria-label="Chart data editor">
+<div class="overlay" use:modalFocus={onClose} tabindex="-1" role="dialog" aria-modal="true" aria-label="Chart data editor">
   <div class="panel">
     <div class="header">
       <label class="field">

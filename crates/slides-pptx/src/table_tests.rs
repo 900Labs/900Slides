@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::io::Write;
 
 use slides_core::{
-    BorderEdge, CellAlign, Color, DashStyle, Fill, Rect, ResizeTable, SetCellText, Shape,
-    TableBorders,
+    BorderEdge, CellAlign, Color, DashStyle, Fill, Link, ParagraphAlignment, ParagraphSpacing,
+    Rect, ResizeTable, SetCellText, Shape, TabAlignment, TabStop, TableBorders, VerticalAlign,
 };
 use zip::write::{FileOptions, ZipWriter};
 
@@ -424,37 +424,389 @@ fn load_chart_graphic_frame_stays_passthrough() {
     }
 }
 
+const RICH_CELL: &str = r#"<a:tc>
+  <a:txBody><a:bodyPr/><a:lstStyle/><a:p>
+    <a:pPr algn="ctr"/>
+    <a:r><a:rPr b="1" i="1" u="sng" strike="sngStrike" baseline="30000" sz="1635">
+      <a:solidFill><a:srgbClr val="123456"><a:alpha val="40000"/></a:srgbClr></a:solidFill>
+      <a:latin typeface="Menlo"/>
+    </a:rPr><a:t xml:space="preserve"> Bold &amp; linked </a:t></a:r>
+    <a:br><a:rPr i="1"/></a:br><a:r><a:t>plain &lt;text&gt;</a:t></a:r>
+  </a:p><a:p/><a:p><a:pPr algn="r"/><a:r><a:t>last</a:t></a:r></a:p></a:txBody>
+  <a:tcPr/>
+</a:tc>"#;
+
+fn rich_table_pptx(cell: &str) -> Vec<u8> {
+    let legacy_cell = plain_tc("Alpha", None, None);
+    build_single_slide(&table_body().replace(&legacy_cell, cell))
+}
+
 #[test]
-fn load_rich_text_cell_collapses_with_warning() {
-    let body = r#"<p:graphicFrame>
-  <p:nvGraphicFramePr><p:cNvPr id="9" name="Rich"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
-  <p:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="1000000"/></p:xfrm>
-  <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">
-    <a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="1000000"/></a:tblGrid>
-      <a:tr h="100000"><a:tc>
-        <a:txBody><a:bodyPr/><a:lstStyle/><a:p>
-          <a:r><a:rPr b="1" i="1"/><a:t>Bold italic text</a:t></a:r>
-        </a:p></a:txBody>
-        <a:tcPr/>
-      </a:tc></a:tr>
-    </a:tbl>
-  </a:graphicData></a:graphic>
-</p:graphicFrame>"#;
-    let pptx = build_single_slide(body);
-    let session = load(&pptx).expect("load should succeed");
-    let slide = &session.deck().slides[0];
-    let table = match &slide.shapes[0] {
-        Shape::Table(t) => t,
-        _ => panic!("expected a table"),
+fn rich_cell_preserves_runs_paragraphs_and_links_after_dirty_save() {
+    let mut session = load(&rich_table_pptx(RICH_CELL)).expect("load should succeed");
+    let slide_id = session.deck().slides[0].id.clone();
+    let Shape::Table(table) = &session.deck().slides[0].shapes[0] else {
+        panic!("expected a table");
     };
-    // Text is preserved (collapsed to plain text).
-    assert_eq!(table.cell(0, 0).unwrap().text, "Bold italic text");
-    // A loss warning was recorded.
-    assert!(session
-        .loss_ledger()
-        .warnings()
+    let cell = table.cell(1, 0).unwrap();
+    assert_eq!(cell.text, " Bold & linked \nplain <text>\n\nlast");
+    assert_eq!(cell.align, CellAlign::Center);
+    let rich = cell.rich_paragraphs().unwrap();
+    assert_eq!(rich.len(), 3);
+    assert_eq!(rich[0].style.alignment, ParagraphAlignment::Center);
+    assert!(rich[1].runs.is_empty());
+    assert_eq!(rich[2].style.alignment, ParagraphAlignment::Right);
+    let first = &rich[0].runs[0];
+    assert_eq!(first.text, " Bold & linked ");
+    assert!(first.bold && first.italic && first.underline && first.strikethrough);
+    assert!(!first.code, "a monospace font alone is not inline code");
+    assert_eq!(first.vertical_align, VerticalAlign::Superscript);
+    assert_eq!(first.font_family.as_deref(), Some("Menlo"));
+    assert_eq!(first.font_size, Some(1635.0 * 127.0));
+    assert_eq!(
+        first.color,
+        Some(Color {
+            r: 0x12,
+            g: 0x34,
+            b: 0x56,
+            a: 102
+        })
+    );
+    let line_break = &rich[0].runs[1];
+    assert_eq!(line_break.text, "\n");
+    assert!(line_break.italic);
+    assert!(!rich[0].runs[2].bold);
+    assert!(session.loss_ledger().warnings().is_empty());
+
+    let mut widths = table.column_widths.clone();
+    widths[0] += 100_000.0;
+    let heights = table.rows.iter().map(|row| row.height).collect();
+    let mut edited = rich.to_vec();
+    edited[0].runs[0].text = " Edited ".to_string();
+    edited[0].runs[0].code = true;
+    edited[0].runs[0].link = Some(Link::new("https://example.com/?a=1&b=2").unwrap());
+    session
+        .execute(Box::new(ResizeTable::new(
+            slide_id.clone(),
+            0,
+            widths.clone(),
+            heights,
+        )))
+        .unwrap();
+    session
+        .execute(Box::new(SetCellText::new(
+            slide_id.clone(),
+            0,
+            1,
+            1,
+            "neighbor",
+        )))
+        .unwrap();
+    let saved = save(&session).unwrap();
+    let mut reopened = load(&saved).unwrap();
+    let Shape::Table(table) = &reopened.deck().slides[0].shapes[0] else {
+        panic!("expected a table");
+    };
+    let Shape::Table(original_table) = &session.deck().slides[0].shapes[0] else {
+        panic!("expected a table");
+    };
+    assert_eq!(table.cell(1, 0), original_table.cell(1, 0));
+    assert_eq!(table.cell(1, 1).unwrap().text, "neighbor");
+    assert_eq!(table.column_widths, widths);
+
+    reopened
+        .execute(Box::new(SetCellText::rich(
+            slide_id,
+            0,
+            1,
+            0,
+            edited.clone(),
+        )))
+        .unwrap();
+    let mut result = load(&save(&reopened).unwrap()).unwrap();
+    // Saving another dirty slide version must reuse the imported link target.
+    result
+        .execute(Box::new(SetCellText::new(
+            result.deck().slides[0].id.clone(),
+            0,
+            1,
+            2,
+            "second edit",
+        )))
+        .unwrap();
+    let result = load(&save(&result).unwrap()).unwrap();
+    let Shape::Table(table) = &result.deck().slides[0].shapes[0] else {
+        panic!("expected a table");
+    };
+    let cell = table.cell(1, 0).unwrap();
+    assert_eq!(cell.rich_paragraphs(), Some(edited.as_slice()));
+    assert_eq!(cell.text, " Edited \nplain <text>\n\nlast");
+    assert_eq!(table.cell(1, 1).unwrap().text, "neighbor");
+    assert_eq!(table.cell(1, 2).unwrap().text, "second edit");
+}
+
+#[test]
+fn rich_cell_reports_unsupported_native_text_features() {
+    let cell = RICH_CELL
+        .replace("algn=\"ctr\"", "algn=\"just\"")
+        .replace("a:srgbClr val=\"123456\"", "a:schemeClr val=\"accent1\"")
+        .replace("</a:srgbClr>", "</a:schemeClr>");
+    let session = load(&rich_table_pptx(&cell)).unwrap();
+    assert!(session.loss_ledger().warnings().iter().any(|w| w
+        .message
+        .contains("table cell contains unsupported text formatting")));
+}
+
+#[test]
+fn rich_cell_warns_for_only_list_properties_that_change_on_save() {
+    let standard = r#"<a:pPr lvl="1" marL="720000" indent="-360000"><a:buAutoNum type="arabicPeriod" startAt="1"/></a:pPr>"#;
+    for (properties, expects_warning) in [
+        (standard.to_string(), false),
+        (
+            standard.replace(
+                r#"<a:buAutoNum type="arabicPeriod" startAt="1"/>"#,
+                r#"<a:buChar char="•"/>"#,
+            ),
+            false,
+        ),
+        (standard.replace("arabicPeriod", "romanUcPeriod"), true),
+        (standard.replace(r#"startAt="1""#, r#"startAt="3""#), true),
+        (standard.replace("720000", "812800"), true),
+        (standard.replace("-360000", "-160000"), true),
+        (
+            standard.replace(
+                r#"<a:buAutoNum type="arabicPeriod" startAt="1"/>"#,
+                r#"<a:buChar char="★"/>"#,
+            ),
+            true,
+        ),
+    ] {
+        let cell = format!(
+            "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p>{properties}\
+             <a:r><a:t>List item</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>"
+        );
+        let session = load(&rich_table_pptx(&cell)).unwrap();
+        let warned = session.loss_ledger().warnings().iter().any(|w| {
+            w.message
+                .contains("table cell contains unsupported text formatting")
+        });
+        assert_eq!(warned, expects_warning, "{properties}");
+    }
+}
+
+#[test]
+fn table_rewrite_omits_the_indent_that_resets_impress_tab_stops() {
+    let fixture = include_bytes!("../../slides-fixtures/fixtures/wave-36-table.pptx");
+    let mut session = load(fixture).unwrap();
+    let slide = &session.deck().slides[1];
+    let index = slide
+        .shapes
         .iter()
-        .any(|w| w.message.contains("rich text collapsed")));
+        .position(|shape| matches!(shape, Shape::Table(_)))
+        .unwrap();
+    session
+        .execute(Box::new(SetCellText::new(
+            slide.id.clone(),
+            index,
+            9,
+            4,
+            "56",
+        )))
+        .unwrap();
+    let data = save(&session).unwrap();
+    let xml = String::from_utf8(entry_bytes(&data, "ppt/slides/slide49.xml")).unwrap();
+    let (_, table) = xml.split_once("<a:tbl>").unwrap();
+    let table = table.split_once("</a:tbl>").unwrap().0;
+    assert_eq!(table.matches("<a:pPr ").count(), 51);
+    assert!(!table.contains(r#" indent="0""#));
+    assert!(table.contains(r#"<a:tab pos="558800" algn="dec"/>"#));
+    assert!(table.contains(r#"<a:tab pos="0" algn="l"/>"#));
+
+    // Unedited text boxes on the fixture can be copied verbatim. Exercise
+    // the writer used when those boxes or speaker notes are actually edited.
+    let mut writer = quick_xml::Writer::new(Vec::new());
+    crate::save::write_paragraph(&mut writer, &Default::default(), &Default::default()).unwrap();
+    let text_xml = String::from_utf8(writer.into_inner()).unwrap();
+    assert!(text_xml.contains(r#" indent="0""#));
+}
+
+#[test]
+fn native_cell_spacing_and_tabs_survive_a_dirty_slide_save() {
+    let impress = r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p>
+      <a:pPr><a:lnSpc><a:spcPct val="100000"/></a:lnSpc>
+        <a:tabLst><a:tab pos="0" algn="l"/></a:tabLst></a:pPr>
+      <a:r><a:rPr b="1"/><a:t>Neighbor</a:t></a:r>
+    </a:p></a:txBody><a:tcPr/></a:tc>"#;
+    let diverse = r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>
+      <a:p><a:pPr algn="ctr" defTabSz="0">
+        <a:lnSpc><a:spcPts val="1234"/></a:lnSpc>
+        <a:spcBef><a:spcPts val="0"/></a:spcBef>
+        <a:spcAft><a:spcPct val="50000"/></a:spcAft>
+        <a:buChar char="•"/>
+        <a:tabLst><a:tab pos="-12700" algn="l"/><a:tab pos="144000" algn="ctr"/>
+          <a:tab pos="288000" algn="r"/><a:tab pos="432000" algn="dec"/></a:tabLst>
+      </a:pPr><a:r><a:rPr i="1"/><a:t xml:space="preserve">  A&#9;B TAB C </a:t></a:r></a:p>
+      <a:p><a:pPr defTabSz="360000"><a:lnSpc><a:spcPct val="0"/></a:lnSpc>
+        <a:spcBef><a:spcPct val="75250"/></a:spcBef><a:spcAft><a:spcPts val="300"/></a:spcAft>
+        <a:tabLst/></a:pPr></a:p>
+      <a:p><a:pPr defTabSz="720000"/><a:r><a:t>Last</a:t></a:r></a:p>
+    </a:txBody><a:tcPr/></a:tc>"#
+        .replace(" TAB ", "\t");
+    let slide_xml = table_body()
+        .replace(&plain_tc("Alpha", None, None), &diverse)
+        .replace(&plain_tc("1", Some("FFE699"), None), impress);
+    let mut session = load(&build_single_slide(&slide_xml)).unwrap();
+    assert!(session.loss_ledger().is_empty());
+    let slide = &session.deck().slides[0];
+    let slide_id = slide.id.clone();
+    let Shape::Table(table) = &slide.shapes[0] else {
+        panic!("expected a table");
+    };
+    let neighbor = table.cell(1, 1).unwrap().clone();
+    let impress_style = &neighbor.rich_paragraphs().unwrap()[0].style;
+    assert_eq!(
+        impress_style.line_spacing,
+        Some(ParagraphSpacing::Percent(100_000))
+    );
+    assert_eq!(
+        impress_style.tab_stops,
+        Some(vec![TabStop {
+            position: 0,
+            alignment: TabAlignment::Left
+        }])
+    );
+    let mut edited = table
+        .cell(1, 0)
+        .unwrap()
+        .rich_paragraphs()
+        .unwrap()
+        .to_vec();
+    assert_eq!(edited.len(), 3);
+    assert_eq!(edited[0].runs[0].text, "  A\tB\tC ");
+    assert!(edited[0].runs[0].italic);
+    let style = &edited[0].style;
+    assert_eq!(style.alignment, ParagraphAlignment::Center);
+    assert_eq!(style.line_spacing, Some(ParagraphSpacing::Points(1_234)));
+    assert_eq!(style.space_before, Some(ParagraphSpacing::Points(0)));
+    assert_eq!(style.space_after, Some(ParagraphSpacing::Percent(50_000)));
+    assert_eq!(style.default_tab_size, Some(0));
+    assert_eq!(
+        style.tab_stops.as_deref(),
+        Some(
+            [
+                TabStop {
+                    position: -12_700,
+                    alignment: TabAlignment::Left
+                },
+                TabStop {
+                    position: 144_000,
+                    alignment: TabAlignment::Center
+                },
+                TabStop {
+                    position: 288_000,
+                    alignment: TabAlignment::Right
+                },
+                TabStop {
+                    position: 432_000,
+                    alignment: TabAlignment::Decimal
+                },
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(edited[1].style.tab_stops, Some(Vec::new()));
+    assert_eq!(
+        edited[1].style.line_spacing,
+        Some(ParagraphSpacing::Percent(0))
+    );
+    assert_eq!(
+        edited[1].style.space_before,
+        Some(ParagraphSpacing::Percent(75_250))
+    );
+    assert_eq!(
+        edited[1].style.space_after,
+        Some(ParagraphSpacing::Points(300))
+    );
+    assert_eq!(edited[1].style.default_tab_size, Some(360_000));
+    assert_eq!(edited[2].style.tab_stops, None);
+    assert_eq!(edited[2].style.line_spacing, None);
+    assert_eq!(edited[2].style.default_tab_size, Some(720_000));
+    assert_eq!(impress_style.default_tab_size, None);
+
+    edited[0].runs[0].text.push('!');
+    session
+        .execute(Box::new(SetCellText::rich(
+            slide_id,
+            0,
+            1,
+            0,
+            edited.clone(),
+        )))
+        .unwrap();
+    let bytes = save(&session).unwrap();
+    let xml = String::from_utf8(entry_bytes(&bytes, "ppt/slides/slide1.xml")).unwrap();
+    assert!(xml.contains(r#" indent="-360000""#));
+    assert!(xml.contains(concat!(
+        r#"<a:lnSpc><a:spcPts val="1234"/></a:lnSpc>"#,
+        r#"<a:spcBef><a:spcPts val="0"/></a:spcBef>"#,
+        r#"<a:spcAft><a:spcPct val="50000"/></a:spcAft>"#,
+        r#"<a:buChar char="•"/><a:tabLst>"#,
+    )));
+    let reopened = load(&bytes).unwrap();
+    assert!(reopened.loss_ledger().is_empty());
+    let Shape::Table(table) = &reopened.deck().slides[0].shapes[0] else {
+        panic!("expected a table");
+    };
+    assert_eq!(
+        table.cell(1, 0).unwrap().rich_paragraphs(),
+        Some(edited.as_slice())
+    );
+    assert_eq!(table.cell(1, 1), Some(&neighbor));
+}
+
+#[test]
+fn malformed_cell_layout_warns_but_imports_usable_text_and_layout_values() {
+    let cell = r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p>
+      <a:pPr defTabSz="invalid"><a:lnSpc><a:spcPct val="invalid"/></a:lnSpc>
+        <a:spcBef/><a:spcAft><a:spcPts val="0"/></a:spcAft>
+        <a:tabLst><a:tab pos="0" algn="invalid"/><a:tab pos="123" algn="dec"/></a:tabLst>
+      </a:pPr><a:r><a:t>Text</a:t></a:r>
+    </a:p></a:txBody><a:tcPr/></a:tc>"#;
+    let session = load(&rich_table_pptx(cell)).unwrap();
+    assert_eq!(session.loss_ledger().len(), 1);
+    assert!(session.loss_ledger().warnings()[0]
+        .message
+        .contains("spacing or tab settings"));
+    let Shape::Table(table) = &session.deck().slides[0].shapes[0] else {
+        panic!("expected a table");
+    };
+    let cell = table.cell(1, 0).unwrap();
+    assert_eq!(cell.text, "Text");
+    let style = &cell.rich_paragraphs().unwrap()[0].style;
+    assert_eq!(style.line_spacing, None);
+    assert_eq!(style.space_before, None);
+    assert_eq!(style.space_after, Some(ParagraphSpacing::Points(0)));
+    assert_eq!(style.default_tab_size, None);
+    assert_eq!(
+        style.tab_stops,
+        Some(vec![TabStop {
+            position: 123,
+            alignment: TabAlignment::Decimal
+        }])
+    );
+}
+
+#[test]
+fn inherited_cell_layout_still_warns_when_it_cannot_be_round_tripped() {
+    let cell = r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle>
+      <a:lvl1pPr defTabSz="144000"><a:lnSpc><a:spcPct val="50000"/></a:lnSpc>
+        <a:tabLst><a:tab pos="144000" algn="l"/></a:tabLst></a:lvl1pPr>
+    </a:lstStyle><a:p><a:r><a:t>Text</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>"#;
+    let session = load(&rich_table_pptx(cell)).unwrap();
+    assert_eq!(session.loss_ledger().len(), 1);
+    assert!(session.loss_ledger().warnings()[0]
+        .message
+        .contains("table cell contains unsupported text formatting"));
 }
 
 // ---------------------------------------------------------------------------

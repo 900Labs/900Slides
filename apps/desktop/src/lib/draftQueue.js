@@ -7,8 +7,10 @@
  * @param {{commit: (value: T) => void | Promise<void>, onChange?: (dirty: boolean) => void, delay?: number, maxWait?: number}} options
  */
 export function createDraftQueue({ commit, onChange = () => {}, delay = 600, maxWait = 2000 }) {
-  /** @type {Map<string, {value: T}>} */
+  /** @type {Map<symbol, {key: string, value: T, separate: boolean}>} */
   const pending = new Map()
+  /** @type {Map<string, symbol>} */
+  const latest = new Map()
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let debounce
   /** @type {ReturnType<typeof setTimeout> | undefined} */
@@ -31,9 +33,12 @@ export function createDraftQueue({ commit, onChange = () => {}, delay = 600, max
       while (pending.size > 0) {
         const next = pending.entries().next().value
         if (!next) break
-        const [key, entry] = next
+        const [slot, entry] = next
         await commit(entry.value)
-        if (pending.get(key) === entry) pending.delete(key)
+        if (pending.get(slot) === entry) {
+          pending.delete(slot)
+          if (latest.get(entry.key) === slot) latest.delete(entry.key)
+        }
         onChange(pending.size > 0)
       }
     }).finally(() => { active = undefined })
@@ -47,9 +52,16 @@ export function createDraftQueue({ commit, onChange = () => {}, delay = 600, max
   }
 
   return {
-    /** @param {string} key @param {T} value */
-    set(key, value) {
-      pending.set(key, { value })
+    /**
+     * A separate edit has its own undo step. Preserve both the draft before
+     * it and the separate edit when additional input arrives during a commit.
+     * @param {string} key @param {T} value @param {{separate?: boolean}} [options]
+     */
+    set(key, value, { separate = false } = {}) {
+      const previous = latest.get(key)
+      const slot = previous && !separate && !pending.get(previous)?.separate ? previous : Symbol()
+      latest.set(key, slot)
+      pending.set(slot, { key, value, separate })
       onChange(true)
       if (active) return
       clearTimeout(debounce)
@@ -57,7 +69,10 @@ export function createDraftQueue({ commit, onChange = () => {}, delay = 600, max
       deadline ??= setTimeout(backgroundFlush, maxWait)
     },
     /** @param {string} key @returns {T | undefined} */
-    peek(key) { return pending.get(key)?.value },
+    peek(key) {
+      const slot = latest.get(key)
+      return slot === undefined ? undefined : pending.get(slot)?.value
+    },
     isDirty() { return pending.size > 0 },
     flush,
     // Hosts flush before unmounting; destruction only cancels stale timers.

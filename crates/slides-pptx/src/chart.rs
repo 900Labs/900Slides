@@ -9,13 +9,14 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use slides_core::{
     CategorySeries, ChartData, ChartShape, ChartType, Rect, Transform, XYPoint, XYSeries,
 };
 
 use crate::error::{Error, Result};
+use crate::geometry::emu;
 use crate::load::{copy_element, parse_attr_f64, qname_str, rel_attribute};
 
 /// URI carried by `<a:graphicData>` for chart frames.
@@ -337,12 +338,18 @@ fn chart_start(e: &BytesStart<'_>, st: &mut ChartParseState) {
         "numRef" if (st.in_val || st.in_x_val || st.in_y_val) => st.in_num_ref = true,
         "strCache" if st.in_str_ref => st.in_str_cache = true,
         "numCache" if st.in_num_ref => st.in_num_cache = true,
+        "strLit" if st.in_cat => st.in_str_cache = true,
+        "numLit" if st.in_cat || st.in_val || st.in_x_val || st.in_y_val => st.in_num_cache = true,
         "pt" if (st.in_str_cache || st.in_num_cache) => {
             st.in_pt = true;
             st.pt_index = attr_by_local_name(e, "idx").and_then(|v| v.parse().ok());
             st.text.clear();
         }
         "v" if st.in_pt => st.in_v = true,
+        "v" if st.in_ser && st.in_tx && !st.in_str_ref => {
+            st.text.clear();
+            st.in_v = true;
+        }
         _ => {}
     }
 }
@@ -407,19 +414,28 @@ fn chart_end(local: &str, st: &mut ChartParseState) {
             st.in_num_ref = false;
             st.in_num_cache = false;
         }
-        "strCache" => st.in_str_cache = false,
-        "numCache" => st.in_num_cache = false,
+        "strCache" | "strLit" => st.in_str_cache = false,
+        "numCache" | "numLit" => st.in_num_cache = false,
         "strRef" => st.in_str_ref = false,
         "numRef" => st.in_num_ref = false,
+        "v" if st.in_ser && st.in_tx && !st.in_pt && !st.in_str_ref => {
+            st.current_series_name = std::mem::take(&mut st.text);
+            st.in_v = false;
+        }
         "pt" if st.in_pt => {
             st.in_pt = false;
             if st.in_str_cache && st.in_title {
                 // title text is captured by <t> end
             } else if st.in_str_cache && st.in_tx {
                 st.current_series_name = std::mem::take(&mut st.text);
-            } else if st.in_str_cache && st.in_cat {
+            } else if (st.in_str_cache || st.in_num_cache) && st.in_cat {
                 st.categories.push(std::mem::take(&mut st.text));
-            } else if st.in_num_cache && (st.in_val || st.in_y_val) {
+            } else if st.in_num_cache && st.in_y_val {
+                if let Ok(v) = st.text.trim().parse::<f64>() {
+                    st.current_y_values.push(v);
+                }
+                st.text.clear();
+            } else if st.in_num_cache && st.in_val {
                 if let Ok(v) = st.text.trim().parse::<f64>() {
                     st.current_values.push(v);
                 }
@@ -531,6 +547,17 @@ impl ChartPatchState {
 /// the data-bearing sections. Only `c:title`, `c:strCache`/`c:numCache`
 /// values, and the chart-type element tag are updated.
 pub fn patch_chart_xml(original: &str, chart: &ChartShape) -> Result<Vec<u8>> {
+    let saved = parse_chart_xml(original, chart.transform);
+    if saved.as_ref().is_some_and(|saved| {
+        saved.chart_type != chart.chart_type
+            || series_count(&saved.data) != series_count(&chart.data)
+    }) && original.contains("<c:numLit>")
+        && !original.contains("<c:externalData")
+    {
+        // A structural edit needs a matching set of series and axes. Inline
+        // charts have no workbook, formula references or user data bindings.
+        return Ok(generate_chart_xml(chart));
+    }
     let mut reader = Reader::from_str(original);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
@@ -538,8 +565,7 @@ pub fn patch_chart_xml(original: &str, chart: &ChartShape) -> Result<Vec<u8>> {
     let mut writer = Writer::new(&mut out);
 
     let mut st = ChartPatchState::new(chart);
-    let title_changed =
-        parse_chart_xml(original, chart.transform).is_none_or(|saved| saved.title != chart.title);
+    let title_changed = saved.is_none_or(|saved| saved.title != chart.title);
     let mut title_written = false;
 
     loop {
@@ -612,26 +638,40 @@ pub fn patch_chart_xml(original: &str, chart: &ChartShape) -> Result<Vec<u8>> {
                     st.in_x_val = true;
                 } else if local == "yVal" && st.in_ser {
                     st.in_y_val = true;
-                } else if local == "strCache"
+                } else if local == "v" && st.in_ser && st.in_tx {
+                    write_series_name(&mut writer, e, &st)?;
+                    skip_subtree(&mut reader, &mut buf, "v")?;
+                    buf.clear();
+                    continue;
+                } else if matches!(local.as_str(), "strCache" | "strLit")
                     && ((st.in_ser && (st.in_tx || st.in_cat)) || (st.in_title && st.in_title_tx))
+                    || local == "numLit" && st.in_cat
                 {
                     st.in_str_cache = true;
                     st.skip_depth = 1;
                     st.skip_target = Some("strCache".to_string());
-                    write_replacement_str_cache(&mut writer, &st, &mut reader, &mut buf)?;
+                    let output_tag = if local == "numLit" { "strLit" } else { &local };
+                    write_replacement_str_cache(
+                        &mut writer,
+                        &st,
+                        &mut reader,
+                        &mut buf,
+                        &local,
+                        output_tag,
+                    )?;
                     st.in_str_cache = false;
                     st.skip_depth = 0;
                     st.skip_target = None;
                     buf.clear();
                     continue;
-                } else if local == "numCache"
+                } else if matches!(local.as_str(), "numCache" | "numLit")
                     && st.in_ser
                     && (st.in_val || st.in_x_val || st.in_y_val)
                 {
                     st.in_num_cache = true;
                     st.skip_depth = 1;
                     st.skip_target = Some("numCache".to_string());
-                    write_replacement_num_cache(&mut writer, &st, &mut reader, &mut buf)?;
+                    write_replacement_num_cache(&mut writer, &st, &mut reader, &mut buf, &local)?;
                     st.in_num_cache = false;
                     st.skip_depth = 0;
                     st.skip_target = None;
@@ -741,6 +781,11 @@ pub fn patch_chart_xml(original: &str, chart: &ChartShape) -> Result<Vec<u8>> {
                     buf.clear();
                     continue;
                 }
+                if local == "v" && st.in_ser && st.in_tx {
+                    write_series_name(&mut writer, e, &st)?;
+                    buf.clear();
+                    continue;
+                }
 
                 writer.write_event(Event::Empty(e.clone()))?;
             }
@@ -825,11 +870,38 @@ fn chart_title_xml(title: Option<&str>) -> String {
     )).unwrap_or_default()
 }
 
+fn series_count(data: &ChartData) -> usize {
+    match data {
+        ChartData::Category { series, .. } => series.len(),
+        ChartData::XY { series } => series.len(),
+    }
+}
+
+fn write_series_name<W: Write>(
+    writer: &mut Writer<W>,
+    start: &BytesStart<'_>,
+    st: &ChartPatchState,
+) -> Result<()> {
+    let name = match st.data.as_ref() {
+        Some(ChartData::Category { series, .. }) => {
+            series.get(st.series_index).map(|s| s.name.as_str())
+        }
+        Some(ChartData::XY { series }) => series.get(st.series_index).map(|s| s.name.as_str()),
+        None => None,
+    };
+    writer.write_event(Event::Start(start.borrow()))?;
+    writer.write_event(Event::Text(BytesText::new(name.unwrap_or_default())))?;
+    writer.write_event(Event::End(start.to_end()))?;
+    Ok(())
+}
+
 fn write_replacement_str_cache<W: Write>(
     writer: &mut Writer<W>,
     st: &ChartPatchState,
     reader: &mut Reader<&[u8]>,
     buf: &mut Vec<u8>,
+    input_tag: &str,
+    output_tag: &str,
 ) -> Result<()> {
     let values: Vec<String> = if st.in_title {
         st.title.clone().into_iter().collect()
@@ -860,16 +932,18 @@ fn write_replacement_str_cache<W: Write>(
     let count = values.len();
     writer
         .get_mut()
-        .write_all(format!("<c:strCache><c:ptCount val=\"{count}\"/>").as_bytes())?;
+        .write_all(format!("<c:{output_tag}><c:ptCount val=\"{count}\"/>").as_bytes())?;
     for (i, v) in values.iter().enumerate() {
         writer.get_mut().write_all(
             format!("<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", escape_xml(v)).as_bytes(),
         )?;
     }
-    writer.get_mut().write_all(b"</c:strCache>")?;
+    writer
+        .get_mut()
+        .write_all(format!("</c:{output_tag}>").as_bytes())?;
 
     // Consume the original strCache subtree.
-    skip_subtree(reader, buf, "strCache")?;
+    skip_subtree(reader, buf, input_tag)?;
     Ok(())
 }
 
@@ -878,6 +952,7 @@ fn write_replacement_num_cache<W: Write>(
     st: &ChartPatchState,
     reader: &mut Reader<&[u8]>,
     buf: &mut Vec<u8>,
+    tag: &str,
 ) -> Result<()> {
     let values: Vec<f64> = if st.in_val {
         st.data
@@ -914,17 +989,20 @@ fn write_replacement_num_cache<W: Write>(
     };
 
     let count = values.len();
-    writer
-        .get_mut()
-        .write_all(format!("<c:numCache><c:ptCount val=\"{count}\"/>").as_bytes())?;
+    writer.get_mut().write_all(
+        format!("<c:{tag}><c:formatCode>General</c:formatCode><c:ptCount val=\"{count}\"/>")
+            .as_bytes(),
+    )?;
     for (i, v) in values.iter().enumerate() {
         writer
             .get_mut()
             .write_all(format!("<c:pt idx=\"{i}\"><c:v>{v}</c:v></c:pt>").as_bytes())?;
     }
-    writer.get_mut().write_all(b"</c:numCache>")?;
+    writer
+        .get_mut()
+        .write_all(format!("</c:{tag}>").as_bytes())?;
 
-    skip_subtree(reader, buf, "numCache")?;
+    skip_subtree(reader, buf, tag)?;
     Ok(())
 }
 
@@ -959,17 +1037,7 @@ fn skip_subtree<R: std::io::BufRead>(
 
 /// Generates a complete chart XML part for a newly inserted chart.
 pub fn generate_chart_xml(chart: &ChartShape) -> Vec<u8> {
-    let title_xml = chart
-        .title
-        .as_ref()
-        .map(|t| {
-            format!(
-                r#"<c:title><c:tx><c:rich><a:bodyPr xmlns:a="{A_NS}"/><a:lstStyle xmlns:a="{A_NS}"/><a:p xmlns:a="{A_NS}"><a:r><a:rPr/><a:t xml:space="preserve">{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>"#,
-                escape_xml(t)
-            )
-        })
-        .unwrap_or_default();
-
+    let title_xml = chart_title_xml(chart.title.as_deref());
     let plot_area_xml = generate_plot_area(chart);
 
     format!(
@@ -978,6 +1046,7 @@ pub fn generate_chart_xml(chart: &ChartShape) -> Vec<u8> {
   <c:chart>
     {title_xml}
     <c:plotArea>
+      <c:layout/>
       {plot_area_xml}
     </c:plotArea>
     <c:plotVisOnly val="1"/>
@@ -1011,15 +1080,30 @@ fn generate_plot_area(chart: &ChartShape) -> String {
         }
     }
 
-    let end_tag = match chart.chart_type {
-        ChartType::Bar | ChartType::Column => "</c:barChart>",
-        ChartType::Line => "</c:lineChart>",
-        ChartType::Area => "</c:areaChart>",
-        ChartType::Pie => "</c:pieChart>",
-        ChartType::Scatter => "</c:scatterChart>",
-    };
+    let end_tag = chart_type_element_name(chart.chart_type);
+    if chart.chart_type == ChartType::Pie {
+        return format!("{chart_type_xml}{series_xml}</c:{end_tag}>");
+    }
+    let horizontal = chart.chart_type == ChartType::Bar;
+    let (category_position, value_position) = if horizontal { ("l", "b") } else { ("b", "l") };
+    let category_axis = chart_axis_xml(
+        1,
+        2,
+        category_position,
+        chart.chart_type == ChartType::Scatter,
+    );
+    let value_axis = chart_axis_xml(2, 1, value_position, true);
 
-    format!("{chart_type_xml}{series_xml}{end_tag}")
+    format!(
+        r#"{chart_type_xml}{series_xml}<c:axId val="1"/><c:axId val="2"/></c:{end_tag}>{category_axis}{value_axis}"#,
+    )
+}
+
+fn chart_axis_xml(id: u32, cross: u32, position: &str, numeric: bool) -> String {
+    let tag = if numeric { "valAx" } else { "catAx" };
+    format!(
+        r#"<c:{tag}><c:axId val="{id}"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{position}"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="{cross}"/><c:crosses val="autoZero"/></c:{tag}>"#,
+    )
 }
 
 fn generate_category_series(series: &CategorySeries, categories: &[String], idx: usize) -> String {
@@ -1038,11 +1122,12 @@ fn generate_category_series(series: &CategorySeries, categories: &[String], idx:
     }
 
     format!(
-        r#"<c:ser><c:idx val="{idx}"/><c:order val="{idx}"/>\
-<c:tx><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{}</c:v></c:pt></c:strCache></c:strRef></c:tx>\
-<c:cat><c:strRef><c:strCache><c:ptCount val="{cat_count}"/>{cat_pts}</c:strCache></c:strRef></c:cat>\
-<c:val><c:numRef><c:numCache><c:ptCount val="{val_count}"/>{val_pts}</c:numCache></c:numRef></c:val></c:ser>"#,
-        escape_xml(&series.name)
+        "<c:ser><c:idx val=\"{idx}\"/><c:order val=\"{idx}\"/>\
+         <c:tx><c:v>{}</c:v></c:tx>\
+         <c:cat><c:strLit><c:ptCount val=\"{cat_count}\"/>{cat_pts}</c:strLit></c:cat>\
+         <c:val>{}</c:val></c:ser>",
+        escape_xml(&series.name),
+        numeric_literal_xml(val_count, &val_pts)
     )
 }
 
@@ -1056,11 +1141,18 @@ fn generate_xy_series(series: &XYSeries, idx: usize) -> String {
     }
 
     format!(
-        r#"<c:ser><c:idx val="{idx}"/><c:order val="{idx}"/>\
-<c:tx><c:strRef><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{}</c:v></c:pt></c:strCache></c:strRef></c:tx>\
-<c:xVal><c:numRef><c:numCache><c:ptCount val="{x_count}"/>{x_pts}</c:numCache></c:numRef></c:xVal>\
-<c:yVal><c:numRef><c:numCache><c:ptCount val="{x_count}"/>{y_pts}</c:numCache></c:numRef></c:yVal></c:ser>"#,
-        escape_xml(&series.name)
+        "<c:ser><c:idx val=\"{idx}\"/><c:order val=\"{idx}\"/>\
+         <c:tx><c:v>{}</c:v></c:tx>\
+         <c:xVal>{}</c:xVal><c:yVal>{}</c:yVal></c:ser>",
+        escape_xml(&series.name),
+        numeric_literal_xml(x_count, &x_pts),
+        numeric_literal_xml(x_count, &y_pts)
+    )
+}
+
+fn numeric_literal_xml(count: usize, points: &str) -> String {
+    format!(
+        r#"<c:numLit><c:formatCode>General</c:formatCode><c:ptCount val="{count}"/>{points}</c:numLit>"#,
     )
 }
 
@@ -1084,7 +1176,10 @@ pub fn chart_graphic_frame_xml(chart: &ChartShape, id: &str, name: &str, rid: &s
          <a:graphic><a:graphicData uri=\"{CHART_GRAPHIC_URI}\">\
          <c:chart xmlns:c=\"{C_NS}\" r:id=\"{rid}\"/>\
          </a:graphicData></a:graphic></p:graphicFrame>",
-        f.x, f.y, f.width, f.height
+        emu(f.x),
+        emu(f.y),
+        emu(f.width),
+        emu(f.height)
     )
 }
 

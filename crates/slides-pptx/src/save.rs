@@ -7,8 +7,9 @@ use quick_xml::events::{BytesCData, BytesDecl, BytesEnd, BytesStart, BytesText, 
 use quick_xml::{Reader, Writer};
 use slides_core::{
     Animation, BorderEdge, BuildEffect, BuildStep, CellAlign, Crop, DashStyle, Fill,
-    GeometricShape, Geometry, ImageShape, ListStyle, Outline, Paragraph, Run, Shape, Slide,
-    TableCell, TableShape, TextBox, Transform, Transition, TransitionKind, VerticalAlign,
+    GeometricShape, Geometry, ImageShape, ListStyle, Outline, Paragraph, ParagraphAlignment,
+    ParagraphSpacing, Run, Shape, Slide, SlideSize, TabAlignment, TableCell, TableShape, TextBox,
+    Transform, Transition, TransitionKind, VerticalAlign,
 };
 use zip::write::{FileOptions, ZipWriter};
 
@@ -17,9 +18,14 @@ use crate::chart::{
     parse_chart_xml, patch_chart_xml, CT_CHART,
 };
 use crate::error::{Error, Result};
-use crate::geometry;
+use crate::geometry::{self, emu};
+use crate::inheritance::{
+    is_text_placeholder, set_slide_background, set_text_placeholder_frame, InheritanceParts,
+    SlideInheritance, ThemePart,
+};
 use crate::load::{
-    attr_by_local_name, copy_element, extract_blip_embed, rels_path_for, SHAPE_ELEMENT_NAMES,
+    attr_by_local_name, copy_element, extract_blip_embed, parse_text_box, rels_path_for, SlideRels,
+    SHAPE_ELEMENT_NAMES,
 };
 use crate::media as pkgmedia;
 use crate::package::{
@@ -44,7 +50,7 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
     let mut writer = ZipWriter::new(&mut out);
     let options = FileOptions::<()>::default().compression_method(zip::CompressionMethod::Deflated);
 
-    let mut content_types = session.content_types.clone();
+    let mut content_types = session.source_content_types();
     content_types.ensure_override(&session.manifest_path, CT_MANIFEST);
 
     let need_manifest_rel = session.manifest_rel_id.is_none();
@@ -75,10 +81,36 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
         content_types.ensure_override(path, CT_SLIDE);
     }
 
+    let changed_notes: Vec<_> = session
+        .deck
+        .slides
+        .iter()
+        .filter(|slide| {
+            session.original_notes.get(&slide.id).map_or_else(
+                || slide.rich_notes.is_some() || !slide.notes.is_empty(),
+                |original| !original.matches(slide),
+            )
+        })
+        .collect();
+    let mut new_notes_needed = false;
+    for slide in &changed_notes {
+        if (slide.rich_notes.is_some() || !slide.notes.is_empty())
+            && !crate::notes::has_notes_part(&mut archive, &all_slide_paths[&slide.id])?
+        {
+            new_notes_needed = true;
+            break;
+        }
+    }
+
     let mut dirty_slide_ids: HashSet<String> = session
         .dirty_slides
         .iter()
-        .filter(|id| session.deck.slide(id).is_some())
+        .filter(|id| {
+            session
+                .deck
+                .slide(id)
+                .is_some_and(|slide| !session.has_unchanged_native_copy(slide))
+        })
         .cloned()
         .collect();
     dirty_slide_ids.extend(new_slide_ids.iter().cloned());
@@ -93,19 +125,26 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
     // covers insertion, undoing a persisted insertion, and future reordering;
     // ordinary edit saves still keep it byte-for-byte as before.
     let has_added_or_removed_slide = !new_slide_ids.is_empty()
+        || session.has_pending_duplicates()
         || session
             .slide_paths
             .keys()
             .any(|id| session.deck.slide(id).is_none());
-    let mut presentation_save =
-        match prepare_presentation_save(session, &mut archive, &all_slide_paths) {
-            Ok(state) => state,
-            // Some narrow synthetic fixtures model individual slide XML parts
-            // without a complete package relationship graph. They cannot carry
-            // a structural delta, so retain their legacy lossless save path.
-            Err(Error::MissingRelationship(_)) if !has_added_or_removed_slide => None,
-            Err(error) => return Err(error),
-        };
+    let mut presentation_save = match prepare_presentation_save(
+        session,
+        &mut archive,
+        &all_slide_paths,
+        new_notes_needed,
+    ) {
+        Ok(state) => state,
+        // Some narrow synthetic fixtures model individual slide XML parts
+        // without a complete package relationship graph. They cannot carry
+        // a structural delta, so retain their legacy lossless save path.
+        Err(Error::MissingRelationship(_)) if !has_added_or_removed_slide && !new_notes_needed => {
+            None
+        }
+        Err(error) => return Err(error),
+    };
     if let Some(state) = &presentation_save {
         for path in &state.removed_slide_paths {
             content_types.overrides.remove(&format!("/{path}"));
@@ -149,28 +188,39 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
             .filter(|r| r.rel_type == REL_TYPE_HYPERLINK)
             .map(|r| (r.target.clone(), r.id.clone()))
             .collect();
-        for shape in &slide.shapes {
-            let Shape::TextBox(text_box) = shape else {
-                continue;
+        let links = slide.shapes.iter().flat_map(|shape| {
+            let text_box = match shape {
+                Shape::TextBox(text_box) => text_box.paragraphs.as_slice(),
+                _ => &[],
             };
-            for paragraph in &text_box.paragraphs {
-                for run in &paragraph.runs {
-                    if let Some(link) = &run.link {
-                        if url_to_rid.contains_key(&link.url) {
-                            continue;
-                        }
-                        max_rid += 1;
-                        let rid = format!("rId{max_rid}");
-                        url_to_rid.insert(link.url.clone(), rid.clone());
-                        additions.push(Rel {
-                            id: rid,
-                            rel_type: REL_TYPE_HYPERLINK.to_string(),
-                            target: link.url.clone(),
-                            target_mode: Some("External".to_string()),
-                        });
-                    }
-                }
+            let rows = match shape {
+                Shape::Table(table) => table.rows.as_slice(),
+                _ => &[],
+            };
+            let cells = rows
+                .iter()
+                .flat_map(|row| &row.cells)
+                .filter_map(TableCell::rich_paragraphs)
+                .flatten();
+            text_box
+                .iter()
+                .chain(cells)
+                .flat_map(|paragraph| &paragraph.runs)
+                .filter_map(|run| run.link.as_ref())
+        });
+        for link in links {
+            if url_to_rid.contains_key(&link.url) {
+                continue;
             }
+            max_rid += 1;
+            let rid = format!("rId{max_rid}");
+            url_to_rid.insert(link.url.clone(), rid.clone());
+            additions.push(Rel {
+                id: rid,
+                rel_type: REL_TYPE_HYPERLINK.to_string(),
+                target: link.url.clone(),
+                target_mode: Some("External".to_string()),
+            });
         }
         slide_link_rids.insert(rels_path.clone(), url_to_rid);
 
@@ -240,9 +290,80 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
         &mut slide_rels_additions,
     )?;
 
+    let mut notes_parts = HashMap::new();
+    let notes_master_path = if new_notes_needed {
+        let presentation_path = session
+            .package_rels
+            .iter()
+            .find(|rel| rel.rel_type == REL_TYPE_OFFICE_DOCUMENT)
+            .and_then(|rel| rel.resolve(""))
+            .ok_or_else(|| Error::MissingRelationship(REL_TYPE_OFFICE_DOCUMENT.into()))?;
+        let original_rels;
+        let rels = if let Some(state) = &presentation_save {
+            &state.rels
+        } else {
+            original_rels = parse_rels(&crate::load::read_entry_to_string(
+                &mut archive,
+                &rels_path_for(&presentation_path),
+            )?)?;
+            &original_rels
+        };
+        let (path, relationship) = crate::notes::master_path(
+            &mut archive,
+            &presentation_path,
+            rels,
+            &mut notes_parts,
+            &mut content_types,
+        )?;
+        if let Some(relationship) = relationship {
+            let state = presentation_save
+                .as_mut()
+                .expect("presentation state is prepared when adding a notes master");
+            state.notes_master_rid = Some(relationship.id.clone());
+            state.rels.push(relationship);
+        }
+        Some(path)
+    } else {
+        None
+    };
+    for slide in changed_notes {
+        let path = &all_slide_paths[&slide.id];
+        if slide.rich_notes.is_some()
+            || !slide.notes.is_empty()
+            || crate::notes::has_notes_part(&mut archive, path)?
+        {
+            crate::notes::save_slide_notes(
+                &mut archive,
+                path,
+                slide,
+                notes_master_path.as_deref(),
+                &mut notes_parts,
+                &mut slide_rels_additions,
+                &mut content_types,
+            )?;
+        }
+    }
+
     let mut manifest_seen = false;
     let mut content_types_seen = false;
     let mut rels_seen = false;
+    let mut inheritance_parts = InheritanceParts::default();
+    let presentation_path = session
+        .package_rels
+        .iter()
+        .find(|rel| rel.rel_type == REL_TYPE_OFFICE_DOCUMENT)
+        .and_then(|rel| rel.resolve(""));
+    if let Some(path) = &presentation_path {
+        crate::notes::split_shared_master_themes(
+            &mut archive,
+            path,
+            &mut notes_parts,
+            &mut content_types,
+        )?;
+    }
+    let presentation_theme = presentation_path
+        .and_then(|path| ThemePart::read_presentation(&mut archive, &path))
+        .unwrap_or_default();
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -271,7 +392,20 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
                 .expect("checked presentation save state above");
             let mut original_xml = String::new();
             entry.read_to_string(&mut original_xml)?;
-            let xml = patch_presentation_slide_list(&original_xml, &state.entries)?;
+            let entries = state.structural_change.then_some(state.entries.as_slice());
+            let xml = if entries.is_some() || state.notes_master_rid.is_some() {
+                patch_presentation_slide_list(
+                    &original_xml,
+                    entries,
+                    state.notes_master_rid.as_deref(),
+                )?
+            } else {
+                original_xml.into_bytes()
+            };
+            let xml = match &state.slide_size {
+                Some(size) => patch_presentation_slide_size(&xml, size)?,
+                None => xml,
+            };
             writer.start_file(&name, options)?;
             writer.write_all(&xml)?;
             state.presentation_seen = true;
@@ -282,9 +416,13 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
             let state = presentation_save
                 .as_mut()
                 .expect("checked presentation save state above");
-            let xml = write_rels(&state.rels)?;
-            writer.start_file(&name, options)?;
-            writer.write_all(&xml)?;
+            if state.structural_change || state.notes_master_rid.is_some() {
+                let xml = write_rels(&state.rels)?;
+                writer.start_file(&name, options)?;
+                writer.write_all(&xml)?;
+            } else {
+                writer.raw_copy_file(entry)?;
+            }
             state.presentation_rels_seen = true;
         } else if name == "_rels/.rels" && need_manifest_rel {
             let rels = add_manifest_rel(&session.package_rels, &session.manifest_path);
@@ -300,6 +438,9 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
             let bytes = write_rels(&rels)?;
             writer.start_file(&name, options)?;
             writer.write_all(&bytes)?;
+        } else if let Some(bytes) = notes_parts.remove(&name) {
+            writer.start_file(&name, options)?;
+            writer.write_all(&bytes)?;
         } else if let Some(bytes) = chart_save_state.patched_chart_parts.remove(&name) {
             writer.start_file(&name, options)?;
             writer.write_all(&bytes)?;
@@ -310,6 +451,17 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
             let slide = &export_slide;
             let mut original_xml = String::new();
             entry.read_to_string(&mut original_xml)?;
+            drop(entry);
+            let inheritance = inheritance_parts.for_saved_slide(&mut archive, &name);
+            if let Some(color) = slide.background {
+                let (source, unsupported) =
+                    inheritance.background(&original_xml, &presentation_theme);
+                if !unsupported && source.unwrap_or(presentation_theme.theme.background) != color {
+                    if let Some(xml) = set_slide_background(&original_xml, color) {
+                        original_xml = xml;
+                    }
+                }
+            }
             let rids = slide_rids
                 .get(slide.id.as_str())
                 .cloned()
@@ -321,7 +473,14 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
                 .unwrap_or_default();
             let rels_path = rels_path_for(&name);
             let link_rids = slide_link_rids.get(&rels_path).cloned().unwrap_or_default();
-            let xml = patch_slide_xml(slide, &original_xml, &rids, &link_rids, &chart_rids)?;
+            let xml = patch_slide_xml(
+                slide,
+                &original_xml,
+                &rids,
+                &link_rids,
+                &chart_rids,
+                &inheritance,
+            )?;
             writer.start_file(&name, options)?;
             writer.write_all(&xml)?;
         } else {
@@ -352,7 +511,17 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
             .get(&rels_path_for(path))
             .cloned()
             .unwrap_or_default();
-        let xml = patch_slide_xml(slide, BLANK_SLIDE_XML, &rids, &link_rids, &chart_rids)?;
+        let native_background = slide
+            .background
+            .and_then(|color| set_slide_background(BLANK_SLIDE_XML, color));
+        let xml = patch_slide_xml(
+            slide,
+            native_background.as_deref().unwrap_or(BLANK_SLIDE_XML),
+            &rids,
+            &link_rids,
+            &chart_rids,
+            &SlideInheritance::default(),
+        )?;
         writer.start_file(path.as_str(), options)?;
         writer.write_all(&xml)?;
     }
@@ -366,6 +535,12 @@ pub fn save(session: &Session) -> Result<Vec<u8>> {
     for (part, bytes) in &chart_save_state.new_chart_parts {
         writer.start_file(part.as_str(), options)?;
         writer.write_all(bytes)?;
+    }
+    let mut notes_parts: Vec<_> = notes_parts.into_iter().collect();
+    notes_parts.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (part, bytes) in notes_parts {
+        writer.start_file(&part, options)?;
+        writer.write_all(&bytes)?;
     }
     for (rels_path, additions) in &slide_rels_additions {
         let bytes = write_rels(additions)?;
@@ -462,15 +637,26 @@ fn prepare_shape_ids(
         let mut package_ids = Vec::with_capacity(slide.shapes.len());
         let model_ids = state.model_ids.entry(slide.id.clone()).or_default();
         for (index, shape) in slide.shapes.iter().enumerate() {
+            let raw_id = if let Shape::Passthrough(object) = shape {
+                let id = extract_shape_id(&String::from_utf8_lossy(&object.raw_bytes));
+                if id.is_none() {
+                    // This opaque element is written unchanged. Reopening it
+                    // derives the same positional ID from the saved order.
+                    let positional_id = format!("shape-{index}");
+                    if !shape.id().is_empty() {
+                        model_ids.insert(shape.id().to_string(), positional_id.clone());
+                    }
+                    package_ids.push(positional_id);
+                    continue;
+                }
+                id
+            } else {
+                None
+            };
             let existing = model_ids
                 .get(shape.id())
                 .cloned()
-                .or_else(|| match shape {
-                    Shape::Passthrough(object) => {
-                        extract_shape_id(&String::from_utf8_lossy(&object.raw_bytes))
-                    }
-                    _ => None,
-                })
+                .or(raw_id)
                 .or_else(|| {
                     if shape.id().is_empty() {
                         original_ids
@@ -731,6 +917,9 @@ struct PresentationSaveState {
     presentation_rels_path: String,
     rels: Vec<Rel>,
     entries: Vec<PresentationSlideEntry>,
+    structural_change: bool,
+    slide_size: Option<SlideSize>,
+    notes_master_rid: Option<String>,
     removed_slide_paths: HashSet<String>,
     removed_slide_rels_paths: HashSet<String>,
     presentation_seen: bool,
@@ -749,6 +938,7 @@ fn prepare_presentation_save(
     session: &Session,
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     slide_paths: &HashMap<String, String>,
+    new_notes_needed: bool,
 ) -> Result<Option<PresentationSaveState>> {
     let presentation_path = session
         .package_rels
@@ -758,6 +948,14 @@ fn prepare_presentation_save(
         .ok_or_else(|| Error::MissingRelationship(REL_TYPE_OFFICE_DOCUMENT.to_string()))?;
     let presentation_rels_path = rels_path_for(&presentation_path);
     let presentation_xml = crate::load::read_entry_to_string(archive, &presentation_path)?;
+    let (_, package_size) = crate::load::parse_presentation(&presentation_xml)?;
+    let model_size = session
+        .deck
+        .slide_size
+        .clone()
+        .unwrap_or_else(SlideSize::widescreen_16_9);
+    let slide_size = (model_size != package_size.unwrap_or_else(SlideSize::widescreen_16_9))
+        .then_some(model_size);
     let presentation_entries = parse_presentation_slide_entries(&presentation_xml)?;
     let mut rels = parse_rels(&crate::load::read_entry_to_string(
         archive,
@@ -794,7 +992,13 @@ fn prepare_presentation_save(
         .cloned()
         .collect();
     let structural_change = current_paths != original_paths || !removed_slide_paths.is_empty();
-    if !structural_change {
+    if !structural_change
+        && slide_size.is_none()
+        && (!new_notes_needed
+            || rels.iter().any(|rel| {
+                rel.rel_type == crate::notes::REL_TYPE_NOTES_MASTER && !rel.is_external()
+            }))
+    {
         return Ok(None);
     }
     let removed_slide_rels_paths = removed_slide_paths
@@ -858,6 +1062,9 @@ fn prepare_presentation_save(
         presentation_rels_path,
         rels,
         entries,
+        structural_change,
+        slide_size,
+        notes_master_rid: None,
         removed_slide_paths,
         removed_slide_rels_paths,
         presentation_seen: false,
@@ -869,30 +1076,48 @@ fn prepare_presentation_save(
 /// presentation XML (masters, notes properties, extension lists) unchanged.
 fn patch_presentation_slide_list(
     original_xml: &str,
-    entries: &[PresentationSlideEntry],
+    entries: Option<&[PresentationSlideEntry]>,
+    notes_master_rid: Option<&str>,
 ) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut writer = Writer::new(&mut output);
     let mut reader = Reader::from_str(original_xml);
-    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut replaced = false;
+    let mut notes_written = false;
 
     loop {
         let event = reader.read_event_into(&mut buf)?;
         match &event {
-            Event::Start(start) if qname_str(start.name()) == "sldIdLst" => {
-                writer.write_event(Event::Start(start.clone().into_owned()))?;
-                write_presentation_slide_entries(&mut writer, entries)?;
-                skip_subtree(&mut reader, &mut buf)?;
-                writer.write_event(Event::End(BytesEnd::new("p:sldIdLst")))?;
-                replaced = true;
+            Event::Start(start) | Event::Empty(start) if qname_str(start.name()) == "sldIdLst" => {
+                if let Some(rid) = notes_master_rid.filter(|_| !notes_written) {
+                    write_notes_master_entry(&mut writer, rid)?;
+                    notes_written = true;
+                }
+                if let Some(entries) = entries {
+                    writer.write_event(Event::Start(start.clone().into_owned()))?;
+                    write_presentation_slide_entries(&mut writer, entries)?;
+                    let end_name = String::from_utf8_lossy(start.name().as_ref()).into_owned();
+                    let has_children = matches!(event, Event::Start(_));
+                    if has_children {
+                        skip_subtree(&mut reader, &mut buf)?;
+                    }
+                    writer.write_event(Event::End(BytesEnd::new(end_name)))?;
+                    replaced = true;
+                } else {
+                    writer.write_event(event)?;
+                }
             }
-            Event::Empty(start) if qname_str(start.name()) == "sldIdLst" => {
-                writer.write_event(Event::Start(start.clone().into_owned()))?;
-                write_presentation_slide_entries(&mut writer, entries)?;
-                writer.write_event(Event::End(BytesEnd::new("p:sldIdLst")))?;
-                replaced = true;
+            Event::Start(start) | Event::Empty(start)
+                if qname_str(start.name()) == "notesMasterIdLst" && notes_master_rid.is_some() =>
+            {
+                if matches!(event, Event::Start(_)) {
+                    skip_subtree(&mut reader, &mut buf)?;
+                }
+                if let Some(rid) = notes_master_rid {
+                    write_notes_master_entry(&mut writer, rid)?;
+                    notes_written = true;
+                }
             }
             Event::Eof => break,
             _ => writer.write_event(event)?,
@@ -900,10 +1125,115 @@ fn patch_presentation_slide_list(
         buf.clear();
     }
 
-    if !replaced {
+    if (entries.is_some() && !replaced) || (notes_master_rid.is_some() && !notes_written) {
         return Err(Error::MissingPart("p:sldIdLst".to_string()));
     }
     Ok(output)
+}
+
+fn patch_presentation_slide_size(xml: &[u8], size: &SlideSize) -> Result<Vec<u8>> {
+    let width = size.width_emu.round();
+    let height = size.height_emu.round();
+    if ![width, height]
+        .iter()
+        .all(|value| (914_400.0..=51_206_400.0).contains(value))
+    {
+        return Err(Error::Save(
+            "native slide dimensions must be between 1 and 56 inches".into(),
+        ));
+    }
+
+    let width = width.to_string();
+    let height = height.to_string();
+    let mut writer = Writer::new(Vec::new());
+    let mut reader = Reader::from_reader(xml);
+    let mut buf = Vec::new();
+    let mut depth = 0usize;
+    let mut size_written = false;
+    loop {
+        let event = reader.read_event_into(&mut buf)?;
+        match &event {
+            Event::Start(start) | Event::Empty(start) if depth == 1 => {
+                let local = qname_str(start.name());
+                if local == "sldSz" {
+                    if !size_written {
+                        let attributes: Vec<_> = start
+                            .attributes()
+                            .flatten()
+                            .filter(|attr| !matches!(attr.key.as_ref(), b"cx" | b"cy" | b"type"))
+                            .collect();
+                        let mut replacement = start.clone();
+                        replacement.clear_attributes();
+                        replacement.extend_attributes(attributes);
+                        replacement.push_attribute(("cx", width.as_str()));
+                        replacement.push_attribute(("cy", height.as_str()));
+                        replacement.push_attribute(("type", "custom"));
+                        writer.write_event(Event::Empty(replacement))?;
+                        size_written = true;
+                    }
+                    if matches!(event, Event::Start(_)) {
+                        skip_subtree(&mut reader, &mut buf)?;
+                    }
+                    buf.clear();
+                    continue;
+                }
+                if !size_written
+                    && matches!(
+                        local.as_str(),
+                        "notesSz"
+                            | "embeddedFontLst"
+                            | "custShowLst"
+                            | "photoAlbum"
+                            | "custDataLst"
+                            | "defaultTextStyle"
+                            | "extLst"
+                    )
+                {
+                    write_new_slide_size(&mut writer, &width, &height)?;
+                    size_written = true;
+                }
+            }
+            Event::End(_) if depth == 1 && !size_written => {
+                write_new_slide_size(&mut writer, &width, &height)?;
+                size_written = true;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        writer.write_event(event)?;
+        buf.clear();
+    }
+    if !size_written {
+        return Err(Error::MissingPart("p:presentation".into()));
+    }
+    Ok(writer.into_inner())
+}
+
+fn write_new_slide_size<W: Write>(writer: &mut Writer<W>, width: &str, height: &str) -> Result<()> {
+    let mut size = BytesStart::new("p:sldSz");
+    size.push_attribute(("xmlns:p", crate::P_NS));
+    size.push_attribute(("cx", width));
+    size.push_attribute(("cy", height));
+    size.push_attribute(("type", "custom"));
+    writer.write_event(Event::Empty(size))?;
+    Ok(())
+}
+
+fn write_notes_master_entry<W: Write>(writer: &mut Writer<W>, rid: &str) -> Result<()> {
+    let mut list = BytesStart::new("p:notesMasterIdLst");
+    list.push_attribute(("xmlns:p", crate::P_NS));
+    list.push_attribute(("xmlns:r", crate::R_NS));
+    writer.write_event(Event::Start(list))?;
+    let mut entry = BytesStart::new("p:notesMasterId");
+    entry.push_attribute(("r:id", rid));
+    writer.write_event(Event::Empty(entry))?;
+    writer.write_event(Event::End(BytesEnd::new("p:notesMasterIdLst")))?;
+    Ok(())
 }
 
 fn write_presentation_slide_entries<W: Write>(
@@ -999,22 +1329,26 @@ fn add_new_slide_layout_relationships(
                     "inserted slide '{new_id}' is missing from the deck"
                 ))
             })?;
-        let source_id = session.deck.slides[..new_index]
+        let source_path = session.deck.slides[..new_index]
             .iter()
             .rev()
             .chain(session.deck.slides[new_index + 1..].iter())
-            .find(|slide| session.slide_paths.contains_key(&slide.id))
-            .map(|slide| slide.id.as_str())
+            .find_map(|slide| session.slide_paths.get(&slide.id))
+            .or_else(|| {
+                // All remaining slides may be unsaved insertions, but a
+                // deleted source slide still supplies a layout in this archive.
+                session
+                    .slide_paths
+                    .values()
+                    .filter(|path| archive.index_for_name(&rels_path_for(path)).is_some())
+                    .min()
+            })
             .ok_or_else(|| {
                 Error::Save(
                     "cannot add a slide because this package has no existing slide layout to copy"
                         .to_string(),
                 )
             })?;
-        let source_path = session
-            .slide_paths
-            .get(source_id)
-            .expect("source id was selected from the path map");
         let source_rels_path = rels_path_for(source_path);
         let source_rels = parse_rels(&crate::load::read_entry_to_string(
             archive,
@@ -1065,7 +1399,7 @@ fn add_manifest_rel(rels: &[Rel], manifest_path: &str) -> Vec<Rel> {
     rels
 }
 
-fn next_rel_id(rels: &[Rel]) -> String {
+pub(crate) fn next_rel_id(rels: &[Rel]) -> String {
     let mut max = 0usize;
     for rel in rels {
         if let Some(n) = rel
@@ -1110,6 +1444,24 @@ fn write_manifest(
         collections.push((
             "sections",
             serde_json::to_string(&sections).unwrap_or_else(|_| "[]".into()),
+        ));
+    }
+    let rich_note_slides: Vec<_> = session
+        .deck
+        .slides
+        .iter()
+        .filter(|slide| {
+            slide
+                .rich_notes
+                .as_ref()
+                .is_some_and(|notes| !crate::notes::has_formatting(notes))
+        })
+        .filter_map(|slide| slide_paths.get(&slide.id))
+        .collect();
+    if !rich_note_slides.is_empty() {
+        collections.push((
+            "richNoteSlides",
+            serde_json::to_string(&rich_note_slides).unwrap_or_else(|_| "[]".into()),
         ));
     }
     let mut mappings = Vec::new();
@@ -1244,6 +1596,7 @@ fn regenerate_sp_tree(
     rids: &HashMap<String, String>,
     link_rids: &HashMap<String, String>,
     chart_rids: &HashMap<usize, String>,
+    inheritance: &SlideInheritance<'_>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     {
@@ -1255,6 +1608,7 @@ fn regenerate_sp_tree(
         let mut in_sp_tree = false;
         let mut sp_tree_depth = 0usize;
         let mut depth = 0usize;
+        let mut placeholders = HashMap::new();
 
         loop {
             let event = reader.read_event_into(&mut buf)?;
@@ -1265,15 +1619,31 @@ fn regenerate_sp_tree(
                         in_sp_tree = true;
                         sp_tree_depth = depth + 1;
                     }
-                    // A top-level original shape element is dropped entirely
-                    // (skipped without writing) and replaced by the model's
-                    // shapes when the tree closes. `skip_subtree` consumes the
-                    // element's body and closing End, so depth is unchanged.
+                    // Retain original text placeholder XML by package ID so a
+                    // sibling deletion does not break their layout bindings.
                     if in_sp_tree
                         && depth == sp_tree_depth
                         && SHAPE_ELEMENT_NAMES.contains(&local.as_str())
                     {
-                        skip_subtree(&mut reader, &mut buf)?;
+                        if local == "sp" {
+                            let start = e.clone().into_owned();
+                            let mut raw = Vec::new();
+                            copy_element(
+                                &mut reader,
+                                &start,
+                                &mut Writer::new(&mut raw),
+                                &mut buf,
+                            )?;
+                            if let Ok(xml) = String::from_utf8(raw) {
+                                if is_text_placeholder(&xml) {
+                                    if let Some(id) = extract_shape_id(&xml) {
+                                        placeholders.insert(id, xml);
+                                    }
+                                }
+                            }
+                        } else {
+                            skip_subtree(&mut reader, &mut buf)?;
+                        }
                     } else {
                         writer.write_event(event.clone())?;
                         depth += 1;
@@ -1283,14 +1653,26 @@ fn regenerate_sp_tree(
                     let local = qname_str(e.name());
                     if local == "spTree" && in_sp_tree {
                         for (index, shape) in slide.shapes.iter().enumerate() {
-                            write_model_shape(
-                                &mut writer,
-                                shape,
-                                rids,
-                                link_rids,
-                                chart_rids,
-                                index,
-                            )?;
+                            if let (Shape::TextBox(text_box), Some(xml)) =
+                                (shape, placeholders.get(shape.id()))
+                            {
+                                write_patched_text_shape(
+                                    &mut writer,
+                                    xml,
+                                    text_box,
+                                    link_rids,
+                                    inheritance,
+                                )?;
+                            } else {
+                                write_model_shape(
+                                    &mut writer,
+                                    shape,
+                                    rids,
+                                    link_rids,
+                                    chart_rids,
+                                    index,
+                                )?;
+                            }
                         }
                         in_sp_tree = false;
                     }
@@ -1354,8 +1736,7 @@ fn write_model_shape<W: Write>(
         }
         Shape::Table(table) => {
             let name = format!("Table {}", index + 1);
-            let xml = table_graphic_frame_xml(table, &id, &name);
-            writer.get_mut().write_all(xml.as_bytes())?;
+            write_table_graphic_frame(writer, table, &id, &name, link_rids)?;
         }
         Shape::Chart(chart) => {
             if let Some(rid) = chart_rids.get(&index) {
@@ -1513,7 +1894,7 @@ fn build_original_id_to_index(xml: &str) -> HashMap<String, usize> {
                         let captured_str = String::from_utf8_lossy(&captured);
                         ids.push(
                             extract_shape_id(&captured_str)
-                                .unwrap_or_else(|| ids.len().to_string()),
+                                .unwrap_or_else(|| format!("shape-{}", ids.len())),
                         );
                     }
                     buf.clear();
@@ -1725,6 +2106,7 @@ fn patch_slide_xml(
     rids: &HashMap<String, String>,
     link_rids: &HashMap<String, String>,
     chart_rids: &HashMap<usize, String>,
+    inheritance: &SlideInheritance<'_>,
 ) -> Result<Vec<u8>> {
     let patch_transition = transition_changed(slide, original_xml);
     let patch_animation = animation_changed(slide, original_xml);
@@ -1745,7 +2127,7 @@ fn patch_slide_xml(
             .is_some_and(|shape| !shape.id().is_empty() && shape.id() != id)
     });
     if identities_changed || count_top_level_shapes(&xml)? > slide.shapes.len() {
-        return regenerate_sp_tree(slide, &xml, rids, link_rids, chart_rids);
+        return regenerate_sp_tree(slide, &xml, rids, link_rids, chart_rids, inheritance);
     }
 
     let mut out = Vec::new();
@@ -1785,11 +2167,12 @@ fn patch_slide_xml(
                                 if local == "sp"
                                     && String::from_utf8_lossy(&captured).contains("<p:txBody") =>
                             {
-                                write_patched_text_box(
+                                write_patched_text_shape(
                                     &mut writer,
                                     &String::from_utf8_lossy(&captured),
                                     text_box,
                                     link_rids,
+                                    inheritance,
                                 )?;
                                 Some(shape)
                             }
@@ -1809,8 +2192,13 @@ fn patch_slide_xml(
                                 if let Shape::Table(table) = shape {
                                     let frame_id = cnvpr_id_for(shape, shape_idx);
                                     let name = format!("Table {}", shape_idx + 1);
-                                    let xml = table_graphic_frame_xml(table, &frame_id, &name);
-                                    writer.get_mut().write_all(xml.as_bytes())?;
+                                    write_table_graphic_frame(
+                                        &mut writer,
+                                        table,
+                                        &frame_id,
+                                        &name,
+                                        link_rids,
+                                    )?;
                                 }
                                 Some(shape)
                             }
@@ -1889,6 +2277,45 @@ fn patch_slide_xml(
     Ok(out)
 }
 
+fn write_patched_text_shape<W: Write>(
+    writer: &mut Writer<W>,
+    original: &str,
+    text_box: &TextBox,
+    link_rids: &HashMap<String, String>,
+    inheritance: &SlideInheritance<'_>,
+) -> Result<()> {
+    let source_rels = SlideRels {
+        hyperlink_by_rid: link_rids
+            .iter()
+            .map(|(url, rid)| (rid.clone(), url.clone()))
+            .collect(),
+        ..SlideRels::default()
+    };
+    let parsed = parse_text_box(original, "", &source_rels, &mut crate::LossLedger::new()).ok();
+    let original_frame = inheritance
+        .text_frame(original)
+        .or_else(|| parsed.as_ref().map(|source| source.frame));
+    let new_xml = if original_frame != Some(text_box.frame) {
+        set_text_placeholder_frame(original, text_box.frame)?
+    } else {
+        None
+    };
+    let xml = new_xml.as_deref().unwrap_or(original);
+    if parsed.is_some_and(|source| source.paragraphs == text_box.paragraphs) {
+        writer.get_mut().write_all(xml.as_bytes())?;
+        Ok(())
+    } else {
+        write_patched_text_body(writer, xml, &text_box.paragraphs, link_rids, false)
+    }
+}
+
+fn escape_description(value: &str) -> String {
+    quick_xml::escape::escape(value)
+        .replace('\t', "&#9;")
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
+}
+
 /// Replaces the `<p:spPr>` (and `<p:blipFill>` for pictures) of a captured
 /// shape element with output regenerated from the model, streaming every other
 /// part of the element through verbatim so non-modeled attributes survive.
@@ -1901,11 +2328,28 @@ fn patch_shape_xml_into<W: Write>(
     let captured_str = std::str::from_utf8(captured)
         .map_err(|_| Error::UnsupportedFormat("non-utf8 shape element".into()))?;
     let generated = generate_shape_xml(shape, rids, captured_str)?;
+    let (replace_sp_pr, replace_fill) = if let Shape::Image(image) = shape {
+        let (transform, crop, embed) = crate::load::original_picture_properties(captured_str);
+        (
+            image.transform != transform,
+            image.crop != crop || rids.get(&image.media_ref) != embed.as_ref(),
+        )
+    } else {
+        (true, true)
+    };
     replace_sp_pr_and_blip_fill(
         writer,
         captured_str,
-        &generated.sp_pr,
-        generated.blip_fill.as_deref(),
+        replace_sp_pr.then_some(generated.sp_pr.as_str()),
+        if replace_fill {
+            generated.blip_fill.as_deref()
+        } else {
+            None
+        },
+        match shape {
+            Shape::Image(image) => Some(image.alt_text.as_deref()),
+            _ => None,
+        },
     )?;
     Ok(())
 }
@@ -1916,8 +2360,9 @@ fn patch_shape_xml_into<W: Write>(
 fn replace_sp_pr_and_blip_fill<W: Write>(
     writer: &mut Writer<W>,
     captured_str: &str,
-    sp_pr: &str,
+    sp_pr: Option<&str>,
     blip_fill: Option<&str>,
+    alt_text: Option<Option<&str>>,
 ) -> Result<()> {
     let mut reader = Reader::from_str(captured_str);
     reader.config_mut().trim_text(false);
@@ -1928,11 +2373,29 @@ fn replace_sp_pr_and_blip_fill<W: Write>(
         match &event {
             Event::Start(e) => {
                 let local = qname_str(e.name());
-                if depth == 1 && local == "spPr" {
-                    writer.get_mut().write_all(sp_pr.as_bytes())?;
-                    skip_subtree(&mut reader, &mut buf)?;
-                    buf.clear();
+                if depth == 2 && local == "cNvPr" && alt_text.is_some() {
+                    let mut updated = e.to_owned();
+                    updated.clear_attributes();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() != b"descr" {
+                            updated.push_attribute(attr);
+                        }
+                    }
+                    if let Some(Some(description)) = alt_text {
+                        let escaped = escape_description(description);
+                        updated.push_attribute((b"descr".as_slice(), escaped.as_bytes()));
+                    }
+                    writer.write_event(Event::Start(updated))?;
+                    depth += 1;
                     continue;
+                }
+                if depth == 1 && local == "spPr" {
+                    if let Some(sp_pr) = sp_pr {
+                        writer.get_mut().write_all(sp_pr.as_bytes())?;
+                        skip_subtree(&mut reader, &mut buf)?;
+                        buf.clear();
+                        continue;
+                    }
                 }
                 if depth == 1 && local == "blipFill" {
                     if let Some(fill) = blip_fill {
@@ -1947,9 +2410,26 @@ fn replace_sp_pr_and_blip_fill<W: Write>(
             }
             Event::Empty(e) => {
                 let local = qname_str(e.name());
-                if depth == 1 && local == "spPr" {
-                    writer.get_mut().write_all(sp_pr.as_bytes())?;
+                if depth == 2 && local == "cNvPr" && alt_text.is_some() {
+                    let mut updated = e.to_owned();
+                    updated.clear_attributes();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() != b"descr" {
+                            updated.push_attribute(attr);
+                        }
+                    }
+                    if let Some(Some(description)) = alt_text {
+                        let escaped = escape_description(description);
+                        updated.push_attribute((b"descr".as_slice(), escaped.as_bytes()));
+                    }
+                    writer.write_event(Event::Empty(updated))?;
                     continue;
+                }
+                if depth == 1 && local == "spPr" {
+                    if let Some(sp_pr) = sp_pr {
+                        writer.get_mut().write_all(sp_pr.as_bytes())?;
+                        continue;
+                    }
                 }
                 if depth == 1 && local == "blipFill" {
                     if let Some(fill) = blip_fill {
@@ -2076,8 +2556,7 @@ fn append_shape<W: Write>(
         }
         Shape::Table(table) => {
             let name = format!("Table {}", index + 1);
-            let xml = table_graphic_frame_xml(table, &id, &name);
-            writer.get_mut().write_all(xml.as_bytes())?;
+            write_table_graphic_frame(writer, table, &id, &name, link_rids)?;
         }
         Shape::Chart(chart) => {
             if let Some(rid) = chart_rids.get(&index) {
@@ -2088,11 +2567,6 @@ fn append_shape<W: Write>(
         }
     }
     Ok(())
-}
-
-/// Formats an EMU/coordinate `f64` as a deterministic attribute string.
-fn emu(value: f64) -> String {
-    format!("{value}")
 }
 
 /// Formats a color as an uppercase `RRGGBB` hex string.
@@ -2236,8 +2710,13 @@ fn is_zero_crop(c: &Crop) -> bool {
 
 /// Builds a complete `<p:pic>` element for an inserted image.
 fn pic_element_xml(image: &ImageShape, embed: &str, id: &str, name: &str) -> String {
+    let descr = image
+        .alt_text
+        .as_ref()
+        .map(|text| format!(" descr=\"{}\"", escape_description(text)))
+        .unwrap_or_default();
     format!(
-        "<p:pic><p:nvPicPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvPicPr><a:picLocks/></p:cNvPicPr><p:nvPr/></p:nvPicPr>{}{}</p:pic>",
+        "<p:pic><p:nvPicPr><p:cNvPr id=\"{id}\" name=\"{name}\"{descr}/><p:cNvPicPr><a:picLocks/></p:cNvPicPr><p:nvPr/></p:nvPicPr>{}{}</p:pic>",
         blip_fill_xml(embed, image.crop.as_ref()),
         image_sp_pr_xml(image)
     )
@@ -2258,7 +2737,13 @@ const TABLE_GRAPHIC_URI: &str = "http://schemas.openxmlformats.org/drawingml/200
 /// The frame carries a `p:xfrm` (off/ext plus rotation), and a `a:graphic`/
 /// `a:graphicData` block containing the full `a:tbl`. Tables are emitted only
 /// for dirty slides, so untouched frames stay byte-for-byte identical (§4.9).
-fn table_graphic_frame_xml(table: &TableShape, id: &str, name: &str) -> String {
+fn write_table_graphic_frame<W: Write>(
+    writer: &mut Writer<W>,
+    table: &TableShape,
+    id: &str,
+    name: &str,
+    link_rids: &HashMap<String, String>,
+) -> Result<()> {
     let f = table.transform.frame;
     let rot = if table.transform.rotation != 0.0 {
         format!(
@@ -2270,49 +2755,77 @@ fn table_graphic_frame_xml(table: &TableShape, id: &str, name: &str) -> String {
     };
     let first_row = if table.header_row { "1" } else { "0" };
 
-    let mut grid = String::new();
-    for &w in &table.column_widths {
-        grid.push_str(&format!("<a:gridCol w=\"{}\"/>", emu(w)));
-    }
-
-    let mut rows_xml = String::new();
-    for row in &table.rows {
-        rows_xml.push_str(&format!("<a:tr h=\"{}\">", emu(row.height)));
-        for cell in &row.cells {
-            rows_xml.push_str(&table_cell_xml(cell));
-        }
-        rows_xml.push_str("</a:tr>");
-    }
-
-    format!(
+    write!(
+        writer.get_mut(),
         "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"{id}\" name=\"{name}\"/>\
          <p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>\
          <p:xfrm{rot}><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></p:xfrm>\
          <a:graphic><a:graphicData uri=\"{TABLE_GRAPHIC_URI}\">\
-         <a:tbl><a:tblPr firstRow=\"{first_row}\"/><a:tblGrid>{grid}</a:tblGrid>{rows_xml}</a:tbl>\
-         </a:graphicData></a:graphic></p:graphicFrame>",
+         <a:tbl><a:tblPr firstRow=\"{first_row}\"/><a:tblGrid>",
         emu(f.x),
         emu(f.y),
         emu(f.width),
         emu(f.height)
-    )
+    )?;
+    for &w in &table.column_widths {
+        write!(writer.get_mut(), "<a:gridCol w=\"{}\"/>", emu(w))?;
+    }
+    writer.get_mut().write_all(b"</a:tblGrid>")?;
+
+    for row in &table.rows {
+        write!(writer.get_mut(), "<a:tr h=\"{}\">", emu(row.height))?;
+        for cell in &row.cells {
+            write_table_cell(writer, cell, link_rids)?;
+        }
+        writer.get_mut().write_all(b"</a:tr>")?;
+    }
+    writer
+        .get_mut()
+        .write_all(b"</a:tbl></a:graphicData></a:graphic></p:graphicFrame>")?;
+    Ok(())
 }
 
-/// Builds a single `<a:tc>` element: a plain-text `a:txBody` and an `a:tcPr`
-/// with the cell's fill and per-edge border overrides.
-fn table_cell_xml(cell: &TableCell) -> String {
-    let ppr = match cell.align {
-        CellAlign::Left => String::new(),
-        CellAlign::Center => "<a:pPr algn=\"ctr\"/>".to_string(),
-        CellAlign::Right => "<a:pPr algn=\"r\"/>".to_string(),
-    };
-    let text = escape_xml_text(&cell.text);
-    let txbody = format!(
-        "<a:txBody><a:bodyPr/><a:lstStyle/><a:p>{ppr}\
-         <a:r><a:rPr/><a:t xml:space=\"preserve\">{text}</a:t></a:r></a:p></a:txBody>"
-    );
-    let tcpr = table_tc_pr_xml(cell);
-    format!("<a:tc>{txbody}{tcpr}</a:tc>")
+fn write_table_cell<W: Write>(
+    writer: &mut Writer<W>,
+    cell: &TableCell,
+    link_rids: &HashMap<String, String>,
+) -> Result<()> {
+    writer
+        .get_mut()
+        .write_all(b"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>")?;
+    if let Some(paragraphs) = cell
+        .rich_paragraphs()
+        .filter(|paragraphs| !paragraphs.is_empty())
+    {
+        for paragraph in paragraphs {
+            write_paragraph_in(writer, paragraph, link_rids, ParagraphContainer::TableCell)?;
+        }
+    } else {
+        let alignment = match cell.align {
+            CellAlign::Left => ParagraphAlignment::Left,
+            CellAlign::Center => ParagraphAlignment::Center,
+            CellAlign::Right => ParagraphAlignment::Right,
+        };
+        write_paragraph_in(
+            writer,
+            &Paragraph {
+                runs: vec![Run::new(&cell.text)],
+                style: slides_core::ParagraphStyle {
+                    alignment,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            link_rids,
+            ParagraphContainer::TableCell,
+        )?;
+    }
+    write!(
+        writer.get_mut(),
+        "</a:txBody>{}</a:tc>",
+        table_tc_pr_xml(cell)
+    )?;
+    Ok(())
 }
 
 /// Builds the `<a:tcPr>` element for a cell. Schema order is borders first
@@ -2354,26 +2867,12 @@ fn table_ln_xml(tag: &str, edge: &BorderEdge) -> String {
     )
 }
 
-/// Escapes a text string for inclusion as XML character data.
-fn escape_xml_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-fn write_patched_text_box<W: Write>(
+pub(crate) fn write_patched_text_body<W: Write>(
     writer: &mut Writer<W>,
     xml: &str,
-    text_box: &TextBox,
+    paragraphs: &[Paragraph],
     link_rids: &HashMap<String, String>,
+    is_notes_body: bool,
 ) -> Result<()> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -2399,14 +2898,27 @@ fn write_patched_text_box<W: Write>(
                     a_p_depth += 1;
                 }
                 if !skip_a_p {
-                    writer.write_event(event)?;
+                    if is_notes_body && tx_body_depth == Some(depth + 1) {
+                        let mut start = e.clone();
+                        for (attr, ns) in [("xmlns:a", crate::A_NS), ("xmlns:r", crate::R_NS)] {
+                            if attribute_by_name(&start, attr).is_none() {
+                                start.push_attribute((attr, ns));
+                            }
+                        }
+                        writer.write_event(Event::Start(start))?;
+                    } else {
+                        writer.write_event(event)?;
+                    }
                 }
                 depth += 1;
             }
             Event::End(e) => {
                 let local = qname_str(e.name());
                 if local == "txBody" && tx_body_depth == Some(depth) {
-                    for paragraph in &text_box.paragraphs {
+                    if is_notes_body && paragraphs.is_empty() {
+                        writer.write_event(Event::Empty(BytesStart::new("a:p")))?;
+                    }
+                    for paragraph in paragraphs {
                         write_paragraph(writer, paragraph, link_rids)?;
                     }
                     tx_body_depth = None;
@@ -2449,41 +2961,169 @@ fn qname_str(q: quick_xml::name::QName) -> String {
     String::from_utf8_lossy(q.local_name().as_ref()).into_owned()
 }
 
-fn write_paragraph<W: Write>(
+pub(crate) fn write_paragraph<W: Write>(
     writer: &mut Writer<W>,
     paragraph: &Paragraph,
     link_rids: &HashMap<String, String>,
 ) -> Result<()> {
+    write_paragraph_in(writer, paragraph, link_rids, ParagraphContainer::TextBody)
+}
+
+enum ParagraphContainer {
+    TextBody,
+    TableCell,
+}
+
+fn write_paragraph_in<W: Write>(
+    writer: &mut Writer<W>,
+    paragraph: &Paragraph,
+    link_rids: &HashMap<String, String>,
+    container: ParagraphContainer,
+) -> Result<()> {
     writer.write_event(Event::Start(BytesStart::new("a:p")))?;
 
     let mut ppr = BytesStart::new("a:pPr");
-    let lvl_str;
-    if paragraph.style.indent_level > 0 {
-        lvl_str = paragraph.style.indent_level.to_string();
+    ppr.push_attribute((
+        "algn",
+        match paragraph.style.alignment {
+            ParagraphAlignment::Left => "l",
+            ParagraphAlignment::Center => "ctr",
+            ParagraphAlignment::Right => "r",
+        },
+    ));
+    // Text boxes without a master list style need explicit margins too.
+    let level = paragraph.style.indent_level.min(8);
+    let lvl_str = level.to_string();
+    if level > 0 {
         ppr.push_attribute(("lvl", lvl_str.as_str()));
+    }
+    let marker = u32::from(paragraph.list_style != ListStyle::None);
+    let margin = ((level + marker) * 360_000).to_string();
+    ppr.push_attribute(("marL", margin.as_str()));
+    // Impress replaces a table paragraph's custom stops with a left stop
+    // at zero when it sees an explicit zero first-line indent.
+    if marker == 1 {
+        ppr.push_attribute(("indent", "-360000"));
+    } else if matches!(container, ParagraphContainer::TextBody) {
+        ppr.push_attribute(("indent", "0"));
+    }
+    let default_tab_size;
+    if let Some(size) = paragraph.style.default_tab_size {
+        default_tab_size = size.to_string();
+        ppr.push_attribute(("defTabSz", default_tab_size.as_str()));
+    }
+    writer.write_event(Event::Start(ppr))?;
+    for (element, spacing) in [
+        ("a:lnSpc", paragraph.style.line_spacing),
+        ("a:spcBef", paragraph.style.space_before),
+        ("a:spcAft", paragraph.style.space_after),
+    ] {
+        if let Some(spacing) = spacing {
+            let (tag, value) = match spacing {
+                ParagraphSpacing::Points(value) => ("a:spcPts", value),
+                ParagraphSpacing::Percent(value) => ("a:spcPct", value),
+            };
+            let value = value.to_string();
+            let mut measure = BytesStart::new(tag);
+            measure.push_attribute(("val", value.as_str()));
+            writer.write_event(Event::Start(BytesStart::new(element)))?;
+            writer.write_event(Event::Empty(measure))?;
+            writer.write_event(Event::End(BytesEnd::new(element)))?;
+        }
     }
     match paragraph.list_style {
         ListStyle::None => {
-            writer.write_event(Event::Empty(ppr))?;
+            // Explicitly turn off list formatting inherited from a placeholder.
+            writer.write_event(Event::Empty(BytesStart::new("a:buNone")))?;
         }
         ListStyle::Ordered => {
             let mut num = BytesStart::new("a:buAutoNum");
-            num.push_attribute(("type", "arabicParenR"));
-            writer.write_event(Event::Start(ppr))?;
+            num.push_attribute(("type", "arabicPeriod"));
             writer.write_event(Event::Empty(num))?;
-            writer.write_event(Event::End(BytesEnd::new("a:pPr")))?;
         }
         ListStyle::Unordered => {
             let mut bullet = BytesStart::new("a:buChar");
             bullet.push_attribute(("char", "•"));
-            writer.write_event(Event::Start(ppr))?;
             writer.write_event(Event::Empty(bullet))?;
-            writer.write_event(Event::End(BytesEnd::new("a:pPr")))?;
         }
     }
+    if let Some(stops) = &paragraph.style.tab_stops {
+        writer.write_event(Event::Start(BytesStart::new("a:tabLst")))?;
+        for stop in stops {
+            let mut tab = BytesStart::new("a:tab");
+            let position = stop.position.to_string();
+            tab.push_attribute(("pos", position.as_str()));
+            tab.push_attribute((
+                "algn",
+                match stop.alignment {
+                    TabAlignment::Left => "l",
+                    TabAlignment::Center => "ctr",
+                    TabAlignment::Right => "r",
+                    TabAlignment::Decimal => "dec",
+                },
+            ));
+            writer.write_event(Event::Empty(tab))?;
+        }
+        writer.write_event(Event::End(BytesEnd::new("a:tabLst")))?;
+    }
+    if paragraph.style.heading.is_some()
+        || paragraph.style.blockquote
+        || paragraph.style.code_block
+        || paragraph.style.code_step_ranges.is_some()
+    {
+        write_style_extension_start(writer)?;
+        let mut metadata = BytesStart::new("s900:paragraph");
+        metadata.push_attribute(("xmlns:s900", crate::TEXT_STYLE_NAMESPACE));
+        if let Some(heading) = paragraph.style.heading {
+            metadata.push_attribute((
+                "heading",
+                match heading {
+                    slides_core::HeadingLevel::H1 => "h1",
+                    slides_core::HeadingLevel::H2 => "h2",
+                    slides_core::HeadingLevel::H3 => "h3",
+                    slides_core::HeadingLevel::H4 => "h4",
+                    slides_core::HeadingLevel::H5 => "h5",
+                    slides_core::HeadingLevel::H6 => "h6",
+                },
+            ));
+        }
+        metadata.push_attribute((
+            "blockquote",
+            if paragraph.style.blockquote { "1" } else { "0" },
+        ));
+        metadata.push_attribute((
+            "codeBlock",
+            if paragraph.style.code_block { "1" } else { "0" },
+        ));
+        if let Some(ranges) = &paragraph.style.code_step_ranges {
+            metadata.push_attribute(("codeStepRanges", ranges.as_str()));
+        }
+        writer.write_event(Event::Empty(metadata))?;
+        write_style_extension_end(writer)?;
+    }
+    writer.write_event(Event::End(BytesEnd::new("a:pPr")))?;
 
     for run in &paragraph.runs {
-        write_run(writer, run, link_rids)?;
+        if run.text.contains('\n') {
+            for (index, line) in run.text.split('\n').enumerate() {
+                if index > 0 {
+                    if *run == Run::new("\n") {
+                        writer.write_event(Event::Empty(BytesStart::new("a:br")))?;
+                    } else {
+                        writer.write_event(Event::Start(BytesStart::new("a:br")))?;
+                        write_run_properties(writer, run, link_rids)?;
+                        writer.write_event(Event::End(BytesEnd::new("a:br")))?;
+                    }
+                }
+                if !line.is_empty() {
+                    let mut line_run = run.clone();
+                    line_run.text = line.to_string();
+                    write_run(writer, &line_run, link_rids)?;
+                }
+            }
+        } else {
+            write_run(writer, run, link_rids)?;
+        }
     }
 
     writer.write_event(Event::End(BytesEnd::new("a:p")))?;
@@ -2497,6 +3137,26 @@ fn write_run<W: Write>(
 ) -> Result<()> {
     writer.write_event(Event::Start(BytesStart::new("a:r")))?;
 
+    write_run_properties(writer, run, link_rids)?;
+    if run.text.is_empty() {
+        writer.write_event(Event::Empty(BytesStart::new("a:t")))?;
+    } else {
+        let mut t = BytesStart::new("a:t");
+        t.push_attribute(("xml:space", "preserve"));
+        writer.write_event(Event::Start(t))?;
+        writer.write_event(Event::Text(BytesText::new(&run.text)))?;
+        writer.write_event(Event::End(BytesEnd::new("a:t")))?;
+    }
+
+    writer.write_event(Event::End(BytesEnd::new("a:r")))?;
+    Ok(())
+}
+
+fn write_run_properties<W: Write>(
+    writer: &mut Writer<W>,
+    run: &Run,
+    link_rids: &HashMap<String, String>,
+) -> Result<()> {
     let mut rpr = BytesStart::new("a:rPr");
     if run.bold {
         rpr.push_attribute(("b", "1"));
@@ -2528,9 +3188,15 @@ fn write_run<W: Write>(
         VerticalAlign::Baseline => {}
     }
 
-    let has_link = run.link.is_some();
-    let needs_rpr_inner = run.font_family.is_some() || has_link || run.color.is_some();
-    if needs_rpr_inner {
+    // Cells require explicit code metadata. Legacy text boxes also need
+    // an explicit false marker for ordinary text in a monospace font.
+    let needs_code_override = run.code
+        || run
+            .font_family
+            .as_deref()
+            .is_some_and(crate::load::is_code_font);
+    if run.font_family.is_some() || run.link.is_some() || run.color.is_some() || needs_code_override
+    {
         writer.write_event(Event::Start(rpr))?;
         if let Some(color) = run.color {
             let alpha = if color.a == 255 {
@@ -2555,21 +3221,32 @@ fn write_run<W: Write>(
                 writer.write_event(Event::Empty(hlink))?;
             }
         }
+        if needs_code_override {
+            write_style_extension_start(writer)?;
+            let mut metadata = BytesStart::new("s900:run");
+            metadata.push_attribute(("xmlns:s900", crate::TEXT_STYLE_NAMESPACE));
+            metadata.push_attribute(("code", if run.code { "1" } else { "0" }));
+            writer.write_event(Event::Empty(metadata))?;
+            write_style_extension_end(writer)?;
+        }
         writer.write_event(Event::End(BytesEnd::new("a:rPr")))?;
     } else {
         writer.write_event(Event::Empty(rpr))?;
     }
 
-    if run.text.is_empty() {
-        writer.write_event(Event::Empty(BytesStart::new("a:t")))?;
-    } else {
-        let mut t = BytesStart::new("a:t");
-        t.push_attribute(("xml:space", "preserve"));
-        writer.write_event(Event::Start(t))?;
-        writer.write_event(Event::Text(BytesText::new(&run.text)))?;
-        writer.write_event(Event::End(BytesEnd::new("a:t")))?;
-    }
+    Ok(())
+}
 
-    writer.write_event(Event::End(BytesEnd::new("a:r")))?;
+fn write_style_extension_start<W: Write>(writer: &mut Writer<W>) -> Result<()> {
+    writer.write_event(Event::Start(BytesStart::new("a:extLst")))?;
+    let mut ext = BytesStart::new("a:ext");
+    ext.push_attribute(("uri", crate::TEXT_STYLE_EXTENSION_URI));
+    writer.write_event(Event::Start(ext))?;
+    Ok(())
+}
+
+fn write_style_extension_end<W: Write>(writer: &mut Writer<W>) -> Result<()> {
+    writer.write_event(Event::End(BytesEnd::new("a:ext")))?;
+    writer.write_event(Event::End(BytesEnd::new("a:extLst")))?;
     Ok(())
 }

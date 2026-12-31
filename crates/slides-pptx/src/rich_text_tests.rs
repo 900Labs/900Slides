@@ -3,8 +3,8 @@
 use std::io::Write;
 
 use slides_core::{
-    EditTextBox, Link, ListStyle, Paragraph, ParagraphStyle, Rect, Run, Shape, TextBox,
-    VerticalAlign,
+    EditTextBox, InsertSlide, Link, ListStyle, Paragraph, ParagraphAlignment, ParagraphStyle, Rect,
+    Run, Shape, Slide, TextBox, VerticalAlign,
 };
 use zip::write::{FileOptions, ZipWriter};
 
@@ -362,6 +362,95 @@ fn round_trip_rich_text() {
 }
 
 #[test]
+fn mixed_run_edit_survives_save_undo_and_redo() {
+    let mut session = load(&build_rich_text_pptx()).unwrap();
+    let slide_id = session.deck().slides[0].id.clone();
+    let paragraphs = |session: &crate::Session| match &session.deck().slides[0].shapes[0] {
+        Shape::TextBox(text_box) => text_box.paragraphs.clone(),
+        _ => panic!("expected text box"),
+    };
+    let original = paragraphs(&session);
+    let mut edited = original.clone();
+    edited[0].runs[0].text = "Bold linked ".into();
+    edited[0].runs[0].font_size = Some(32.0 * 12_700.0);
+    edited[0].runs[0].color = Some(slides_core::Color {
+        r: 20,
+        g: 100,
+        b: 200,
+        a: 255,
+    });
+    edited[0].runs[1].text = "adjacent italic".into();
+    edited[0].runs[1].italic = true;
+    edited[1].runs[0].text = "Second paragraph".into();
+    edited[1].runs[0].underline = true;
+
+    session
+        .execute(Box::new(EditTextBox::new(slide_id, 0, edited.clone())))
+        .unwrap();
+    assert_eq!(session.undo_len(), 1);
+    assert_eq!(paragraphs(&session), edited);
+    assert_eq!(paragraphs(&load(&save(&session).unwrap()).unwrap()), edited);
+
+    assert!(session.undo());
+    assert_eq!(paragraphs(&session), original);
+    assert_eq!(
+        paragraphs(&load(&save(&session).unwrap()).unwrap()),
+        original
+    );
+
+    assert!(session.redo());
+    assert_eq!(paragraphs(&session), edited);
+    assert_eq!(paragraphs(&load(&save(&session).unwrap()).unwrap()), edited);
+}
+
+#[test]
+fn imported_soft_break_survives_mixed_text_edit() {
+    let original = build_rich_text_pptx();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(original)).unwrap();
+    let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let mut part = archive.by_index(index).unwrap();
+        let name = part.name().to_string();
+        let mut bytes = Vec::new();
+        std::io::copy(&mut part, &mut bytes).unwrap();
+        if name == "ppt/slides/slide1.xml" {
+            let xml = String::from_utf8(bytes).unwrap();
+            let marker = "</a:r>\n            <a:r>";
+            assert!(xml.contains(marker));
+            bytes = xml.replacen(marker, "</a:r><a:br/><a:r>", 1).into_bytes();
+        }
+        writer
+            .start_file(name, FileOptions::<()>::default())
+            .unwrap();
+        writer.write_all(&bytes).unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    let mut session = load(&bytes).unwrap();
+    let slide_id = session.deck().slides[0].id.clone();
+    let Shape::TextBox(text_box) = &session.deck().slides[0].shapes[0] else {
+        panic!("expected text box");
+    };
+    let mut paragraphs = text_box.paragraphs.clone();
+    assert_eq!(paragraphs[0].runs[1].text, "\n");
+    paragraphs[0].runs[0].text = "Edited".into();
+    session
+        .execute(Box::new(EditTextBox::new(slide_id, 0, paragraphs.clone())))
+        .unwrap();
+
+    let saved = save(&session).unwrap();
+    let xml = String::from_utf8(entry_bytes(&saved, "ppt/slides/slide1.xml")).unwrap();
+    assert!(xml.contains("<a:br/>"));
+    let reloaded = load(&saved).unwrap();
+    let Shape::TextBox(text_box) = &reloaded.deck().slides[0].shapes[0] else {
+        panic!("expected reloaded text box");
+    };
+    assert_eq!(text_box.paragraphs, paragraphs);
+    assert!(text_box.paragraphs[0].runs[0].bold);
+    assert!(text_box.paragraphs[0].runs[2].code);
+    assert_eq!(text_box.paragraphs.len(), 2);
+}
+
+#[test]
 fn imported_run_size_and_color_survive_text_edit_save_reload() {
     let original = build_rich_text_pptx();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(original)).unwrap();
@@ -456,4 +545,173 @@ fn round_trip_unsafe_hyperlink_is_preserved() {
             .map(|l| l.url.as_str()),
         Some("https://example.com")
     );
+}
+
+#[test]
+fn native_alignment_survives_text_edit_with_lists_and_run_formatting() {
+    let original = build_rich_text_pptx();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(original)).unwrap();
+    let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let mut part = archive.by_index(index).unwrap();
+        let name = part.name().to_string();
+        let mut bytes = Vec::new();
+        std::io::copy(&mut part, &mut bytes).unwrap();
+        if name == "ppt/slides/slide1.xml" {
+            bytes = String::from_utf8(bytes).unwrap()
+                .replace(r#"<a:pPr lvl="1"/>"#, r#"<a:pPr lvl="1" algn="ctr"><a:buAutoNum type="arabicParenR"/></a:pPr>"#)
+                .replace("<a:p>\n            <a:r>\n              <a:rPr/>", "<a:p>\n            <a:pPr algn=\"r\"/><a:r>\n              <a:rPr/>")
+                .replace(r#"<a:rPr b="1" i="1" u="sng" strike="sngStrike" baseline="30000">"#, r#"<a:rPr sz="3200" b="1" i="1" u="sng" strike="sngStrike" baseline="30000"><a:solidFill><a:srgbClr val="1464C8"/></a:solidFill><a:latin typeface="Inter"/>"#)
+                .into_bytes();
+        }
+        writer
+            .start_file(name, FileOptions::<()>::default())
+            .unwrap();
+        writer.write_all(&bytes).unwrap();
+    }
+    let mut session = load(&writer.finish().unwrap().into_inner()).unwrap();
+    let slide_id = session.deck().slides[0].id.clone();
+    let Shape::TextBox(text_box) = &session.deck().slides[0].shapes[0] else {
+        panic!("text box")
+    };
+    let mut paragraphs = text_box.paragraphs.clone();
+    assert_eq!(paragraphs[0].style.alignment, ParagraphAlignment::Center);
+    assert_eq!(paragraphs[1].style.alignment, ParagraphAlignment::Right);
+    assert_eq!(paragraphs[0].style.indent_level, 1);
+    assert_eq!(paragraphs[0].list_style, ListStyle::Ordered);
+    assert_eq!(paragraphs[0].runs[0].font_family.as_deref(), Some("Inter"));
+    assert_eq!(paragraphs[0].runs[0].font_size, Some(32.0 * 12_700.0));
+    assert_eq!(
+        paragraphs[0].runs[0].color,
+        Some(slides_core::Color {
+            r: 20,
+            g: 100,
+            b: 200,
+            a: 255
+        })
+    );
+    paragraphs[0].runs[0].text = "Edited".into();
+    session
+        .execute(Box::new(EditTextBox::new(slide_id, 0, paragraphs.clone())))
+        .unwrap();
+    let saved = save(&session).unwrap();
+    let xml = String::from_utf8(entry_bytes(&saved, "ppt/slides/slide1.xml")).unwrap();
+    assert!(xml.contains(r#"algn="ctr""#));
+    assert!(xml.contains(r#"algn="r""#));
+    let reloaded = load(&saved).unwrap();
+    let Shape::TextBox(text_box) = &reloaded.deck().slides[0].shapes[0] else {
+        panic!("text box")
+    };
+    assert_eq!(text_box.paragraphs, paragraphs);
+}
+
+#[test]
+fn new_slide_alignment_and_lists_round_trip() {
+    let mut session = load(&crate::create_blank_pptx()).unwrap();
+    let paragraphs: Vec<_> = [
+        ParagraphAlignment::Left,
+        ParagraphAlignment::Center,
+        ParagraphAlignment::Right,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, alignment)| Paragraph {
+        runs: vec![Run::new(format!("paragraph {i}"))],
+        list_style: [ListStyle::None, ListStyle::Ordered, ListStyle::Unordered][i],
+        style: ParagraphStyle {
+            alignment,
+            indent_level: i as u32,
+            ..Default::default()
+        },
+    })
+    .collect();
+    let slide = Slide {
+        id: "alignment-slide".into(),
+        shapes: vec![Shape::TextBox(TextBox {
+            id: "alignment-text".into(),
+            frame: Rect::new(0.0, 0.0, 5000000.0, 1000000.0),
+            paragraphs: paragraphs.clone(),
+        })],
+        ..Default::default()
+    };
+    session
+        .execute(Box::new(InsertSlide::new(1, slide)))
+        .unwrap();
+    let saved = save(&session).unwrap();
+    let xml = String::from_utf8(entry_bytes(&saved, "ppt/slides/slide2.xml")).unwrap();
+    assert!(xml.contains("<a:buNone/>"));
+    assert!(xml.contains(r#"<a:buAutoNum type="arabicPeriod"/>"#));
+    assert!(xml.contains(r#"marL="720000" indent="-360000""#));
+    let reopened = load(&saved).unwrap();
+    let Shape::TextBox(text_box) = &reopened.deck().slides[1].shapes[0] else {
+        panic!("text box")
+    };
+    assert_eq!(text_box.paragraphs, paragraphs);
+}
+
+#[test]
+fn editor_styles_and_typefaces_remain_independent_after_save() {
+    let mut session = load(&build_rich_text_pptx()).unwrap();
+    let slide_id = session.deck().slides[0].id.clone();
+    let paragraphs = vec![
+        Paragraph {
+            runs: vec![
+                Run::new("Title").font("JetBrains Mono"),
+                Run::new(" normal"),
+            ],
+            style: ParagraphStyle {
+                heading: Some(slides_core::HeadingLevel::H2),
+                alignment: ParagraphAlignment::Center,
+                blockquote: true,
+                ..Default::default()
+            },
+            list_style: ListStyle::None,
+        },
+        Paragraph {
+            runs: vec![Run::new("explicit code").code(), Run::new("default")],
+            style: ParagraphStyle {
+                code_block: true,
+                code_step_ranges: Some("1|2,3".into()),
+                ..Default::default()
+            },
+            list_style: ListStyle::None,
+        },
+    ];
+    session
+        .execute(Box::new(EditTextBox::new(slide_id, 0, paragraphs.clone())))
+        .unwrap();
+    let saved = save(&session).unwrap();
+    let xml = String::from_utf8(entry_bytes(&saved, "ppt/slides/slide1.xml")).unwrap();
+    assert_eq!(xml.matches("<s900:run ").count(), 2);
+    let reopened = load(&saved).unwrap();
+    let Shape::TextBox(text_box) = &reopened.deck().slides[0].shapes[0] else {
+        panic!("text box")
+    };
+    assert_eq!(text_box.paragraphs, paragraphs);
+}
+
+#[test]
+fn moving_an_ordinary_text_box_preserves_its_new_position_and_rich_text() {
+    let mut session = load(&build_rich_text_pptx()).unwrap();
+    let slide_id = session.deck().slides[0].id.clone();
+    let frame = Rect::new(700000.0, 800000.0, 6000000.0, 1200000.0);
+    session
+        .execute(Box::new(slides_core::MoveShape::new(
+            slide_id,
+            0,
+            slides_core::Transform {
+                frame,
+                rotation: 0.0,
+            },
+        )))
+        .unwrap();
+    let Shape::TextBox(expected) = &session.deck().slides[0].shapes[0] else {
+        panic!("text box")
+    };
+    let reopened = load(&save(&session).unwrap()).unwrap();
+    let Shape::TextBox(actual) = &reopened.deck().slides[0].shapes[0] else {
+        panic!("text box")
+    };
+    assert_eq!(actual.frame, frame);
+    assert_eq!(actual.paragraphs, expected.paragraphs);
 }

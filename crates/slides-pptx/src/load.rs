@@ -7,20 +7,22 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::QName;
 use quick_xml::{Reader, Writer};
 use slides_core::{
-    BorderEdge, CellAlign, Color, Crop, DashStyle, Deck, Fill, GeometricShape, ImageShape, Link,
-    ListStyle, MediaEntry, MediaStore, Outline, Paragraph, ParagraphStyle, PassthroughObject, Rect,
-    Run, Shadow, Shape, Slide, Style, TableBorders, TableCell, TableError, TableRow, TableShape,
-    TextBox, Theme, Transform, VerticalAlign, MAX_TABLE_COLS, MAX_TABLE_ROWS,
+    BorderEdge, Color, Crop, DashStyle, Deck, Fill, GeometricShape, HeadingLevel, ImageShape, Link,
+    ListStyle, MediaEntry, MediaStore, Outline, Paragraph, ParagraphAlignment, ParagraphSpacing,
+    ParagraphStyle, PassthroughObject, Rect, Run, Shadow, Shape, Slide, SlideSize, Style,
+    TabAlignment, TabStop, TableBorders, TableCell, TableError, TableRow, TableShape, TextBox,
+    Transform, VerticalAlign, MAX_TABLE_COLS, MAX_TABLE_ROWS,
 };
 
 use crate::chart::{is_chart_frame, parse_chart_frame};
 use crate::error::{Error, Result};
 use crate::geometry;
+use crate::inheritance::{InheritanceParts, SlideInheritance, ThemePart};
 use crate::ledger::{LossLedger, LossWarning};
 use crate::media as pkgmedia;
 use crate::package::{
     find_rel_by_type, parse_rels, Rel, REL_TYPE_CHART, REL_TYPE_HYPERLINK, REL_TYPE_IMAGE,
-    REL_TYPE_MANIFEST, REL_TYPE_NOTES_SLIDE, REL_TYPE_OFFICE_DOCUMENT, REL_TYPE_SLIDE,
+    REL_TYPE_MANIFEST, REL_TYPE_OFFICE_DOCUMENT, REL_TYPE_SLIDE, REL_TYPE_SLIDE_LAYOUT,
     REL_TYPE_THEME,
 };
 
@@ -93,6 +95,8 @@ pub fn read_entry_to_bytes(
 /// chart part references.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SlideRels {
+    /// Path of the layout applied to the slide.
+    pub layout_path: Option<String>,
     /// `r:embed` relationship id -> media content key (into `deck.media`).
     pub media_by_rid: HashMap<String, String>,
     /// media content key -> relationship id (the inverse of [`Self::media_by_rid`]).
@@ -126,7 +130,11 @@ fn load_slide_rels(
     };
     let rels = parse_rels(&rels_xml)?;
     let base = base_dir(slide_path);
-    let mut out = SlideRels::default();
+    let mut out = SlideRels {
+        layout_path: find_rel_by_type(&rels, REL_TYPE_SLIDE_LAYOUT)
+            .and_then(|rel| rel.resolve(&base)),
+        ..SlideRels::default()
+    };
 
     for rel in &rels {
         if rel.rel_type == REL_TYPE_HYPERLINK && rel.is_external() {
@@ -239,7 +247,8 @@ pub fn load(bytes: &[u8]) -> Result<LoadResult> {
     let presentation_rels_xml = read_entry_to_string(&mut archive, &presentation_rels_path)?;
     let presentation_rels = parse_rels(&presentation_rels_xml)?;
 
-    let slide_rids = parse_presentation(&read_entry_to_string(&mut archive, &presentation_path)?)?;
+    let (slide_rids, slide_size) =
+        parse_presentation(&read_entry_to_string(&mut archive, &presentation_path)?)?;
     let slide_path_by_rid: HashMap<String, String> = presentation_rels
         .iter()
         .filter(|r| r.rel_type == REL_TYPE_SLIDE)
@@ -254,7 +263,22 @@ pub fn load(bytes: &[u8]) -> Result<LoadResult> {
         .find(|r| r.rel_type == REL_TYPE_THEME)
         .and_then(|r| r.resolve(&base_dir(&presentation_path)));
 
+    let manifest_path = package_rels
+        .iter()
+        .find(|r| r.rel_type == REL_TYPE_MANIFEST)
+        .and_then(|r| r.resolve(""));
+    let manifest_xml = manifest_path
+        .as_deref()
+        .and_then(|path| read_entry_to_string(&mut archive, path).ok());
+    let rich_note_slides: std::collections::HashSet<String> = manifest_xml
+        .as_deref()
+        .map(|xml| parse_manifest_collection(xml, "richNoteSlides"))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
     let mut deck = Deck::new();
+    deck.slide_size = slide_size;
     let mut ledger = LossLedger::new();
     let mut slide_paths = HashMap::new();
     let mut slide_media_rids: HashMap<String, HashMap<String, String>> = HashMap::new();
@@ -262,11 +286,12 @@ pub fn load(bytes: &[u8]) -> Result<LoadResult> {
     let mut original_chart_bytes: HashMap<String, Vec<u8>> = HashMap::new();
     let mut slide_chart_rids: HashMap<String, HashMap<String, String>> = HashMap::new();
 
-    if let Some(path) = theme_path {
-        if let Ok(xml) = read_entry_to_string(&mut archive, &path) {
-            deck.theme = parse_theme(&xml).unwrap_or_default();
-        }
-    }
+    let presentation_theme = theme_path
+        .and_then(|path| read_entry_to_string(&mut archive, &path).ok())
+        .and_then(|xml| ThemePart::parse(&xml))
+        .unwrap_or_default();
+    deck.theme = presentation_theme.theme.clone();
+    let mut inheritance_parts = InheritanceParts::default();
 
     for rid in slide_rids {
         let Some(slide_path) = slide_path_by_rid.get(&rid) else {
@@ -278,17 +303,38 @@ pub fn load(bytes: &[u8]) -> Result<LoadResult> {
         };
         let slide_rels = load_slide_rels(&mut archive, slide_path, &mut deck.media, &mut ledger)?;
         let slide_xml = read_entry_to_string(&mut archive, slide_path)?;
+        let inheritance =
+            inheritance_parts.for_slide(&mut archive, slide_rels.layout_path.as_deref());
+        if deck.slides.is_empty() {
+            if let Some(theme) = inheritance.theme {
+                deck.theme = theme.theme.clone();
+            }
+        }
         let mut slide = parse_slide(
             &slide_xml,
             slide_path,
             &slide_rels,
+            &inheritance,
             &mut ledger,
             &mut chart_source_parts,
             &mut original_chart_bytes,
         )?;
+        let (background, unsupported) = inheritance.background(&slide_xml, &presentation_theme);
+        slide.background = background;
+        if unsupported {
+            ledger.add(LossWarning::new(
+                slide_path,
+                "unsupported slide background; original XML preserved",
+            ));
+        }
         slide.id = slide_path.to_string();
-        if let Ok(notes) = load_slide_notes(&mut archive, slide_path) {
-            slide.notes = notes;
+        if let Ok(Some(paragraphs)) =
+            crate::notes::load_notes(&mut archive, slide_path, &mut ledger)
+        {
+            slide.notes = crate::notes::paragraph_text(&paragraphs);
+            if rich_note_slides.contains(slide_path) || crate::notes::has_formatting(&paragraphs) {
+                slide.rich_notes = Some(paragraphs);
+            }
         }
         slide_paths.insert(slide_path.to_string(), slide_path.to_string());
         slide_media_rids.insert(slide_path.to_string(), slide_rels.rid_by_media);
@@ -303,41 +349,34 @@ pub fn load(bytes: &[u8]) -> Result<LoadResult> {
         deck.slides.push(slide);
     }
 
-    let manifest_path = package_rels
-        .iter()
-        .find(|r| r.rel_type == REL_TYPE_MANIFEST)
-        .and_then(|r| r.resolve(""));
-
-    // Read the 900Slides manifest (if present) and parse any embedded comments.
-    // Decks without a manifest or a <comments> section load with empty comments.
+    // Load comments, sections and stable model shape IDs from the optional manifest.
     let mut shape_package_ids: HashMap<String, HashMap<String, String>> = HashMap::new();
-    if let Some(path) = &manifest_path {
-        if let Ok(xml) = read_entry_to_string(&mut archive, path) {
-            deck.comments = parse_manifest_collection(&xml, "comments");
-            deck.sections = parse_manifest_collection(&xml, "sections");
-            let mappings: Vec<crate::session::ShapeIdMapping> =
-                parse_manifest_collection(&xml, "shapeIds");
-            let mut by_path: HashMap<String, HashMap<String, String>> = HashMap::new();
-            for mapping in mappings {
-                if !mapping.model_id.is_empty()
-                    && mapping.package_id.parse::<u32>().is_ok_and(|id| id > 0)
-                {
-                    by_path
-                        .entry(mapping.slide_path)
-                        .or_default()
-                        .insert(mapping.package_id, mapping.model_id);
-                }
+    if let Some(xml) = manifest_xml.as_deref() {
+        deck.comments = parse_manifest_collection(xml, "comments");
+        deck.sections = parse_manifest_collection(xml, "sections");
+        let mappings: Vec<crate::session::ShapeIdMapping> =
+            parse_manifest_collection(xml, "shapeIds");
+        let mut by_path: HashMap<String, HashMap<String, String>> = HashMap::new();
+        for mapping in mappings {
+            if !mapping.model_id.is_empty()
+                && (mapping.package_id.parse::<u32>().is_ok_and(|id| id > 0)
+                    || is_positional_shape_id(&mapping.package_id))
+            {
+                by_path
+                    .entry(mapping.slide_path)
+                    .or_default()
+                    .insert(mapping.package_id, mapping.model_id);
             }
-            for slide in &mut deck.slides {
-                if let Some(ids) = by_path.get(&slide.id) {
-                    for shape in &mut slide.shapes {
-                        if let Some(model_id) = ids.get(shape.id()) {
-                            shape_package_ids
-                                .entry(slide.id.clone())
-                                .or_default()
-                                .insert(model_id.clone(), shape.id().to_string());
-                            shape.set_id(model_id.clone());
-                        }
+        }
+        for slide in &mut deck.slides {
+            if let Some(ids) = by_path.get(&slide.id) {
+                for shape in &mut slide.shapes {
+                    if let Some(model_id) = ids.get(shape.id()) {
+                        shape_package_ids
+                            .entry(slide.id.clone())
+                            .or_default()
+                            .insert(model_id.clone(), shape.id().to_string());
+                        shape.set_id(model_id.clone());
                     }
                 }
             }
@@ -358,7 +397,7 @@ pub fn load(bytes: &[u8]) -> Result<LoadResult> {
     })
 }
 
-fn base_dir(part: &str) -> String {
+pub(crate) fn base_dir(part: &str) -> String {
     std::path::Path::new(part)
         .parent()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -378,39 +417,62 @@ pub(crate) fn rels_path_for(part: &str) -> String {
     }
 }
 
-fn parse_presentation(xml: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_presentation(xml: &str) -> Result<(Vec<String>, Option<SlideSize>)> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut rids = Vec::new();
+    let mut size = None;
+    let mut depth = 0usize;
 
     loop {
-        match reader.read_event_into(&mut buf)? {
+        let event = reader.read_event_into(&mut buf)?;
+        match &event {
             Event::Start(e) | Event::Empty(e) => {
-                if qname_str(e.name()) == "sldId" {
-                    if let Some(rid) = rel_attribute(&e, "id") {
+                let local = e.local_name();
+                if local.as_ref() == b"sldId" {
+                    if let Some(rid) = rel_attribute(e, "id") {
                         rids.push(rid);
                     }
                 }
+                if local.as_ref() == b"sldSz" && depth == 1 {
+                    if let (Some(width), Some(height)) =
+                        (parse_attr_f64(e, "cx"), parse_attr_f64(e, "cy"))
+                    {
+                        if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+                            size = Some(SlideSize {
+                                width_emu: width,
+                                height_emu: height,
+                            });
+                        }
+                    }
+                }
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                }
             }
+            Event::End(_) => depth = depth.saturating_sub(1),
             Event::Eof => break,
             _ => {}
         }
         buf.clear();
     }
-    Ok(rids)
+    Ok((rids, size))
 }
 
 fn parse_slide(
     xml: &str,
     slide_id: &str,
     slide_rels: &SlideRels,
+    inheritance: &SlideInheritance<'_>,
     ledger: &mut LossLedger,
     chart_source_parts: &mut HashMap<String, HashMap<usize, String>>,
     original_chart_bytes: &mut HashMap<String, Vec<u8>>,
 ) -> Result<Slide> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // Shape XML is copied from this reader before its text is parsed. Trimming
+    // here would remove meaningful spaces at the boundaries of adjacent runs.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut shapes: Vec<Shape> = Vec::new();
     let mut shape_ids: Vec<String> = Vec::new();
@@ -475,7 +537,12 @@ fn parse_slide(
                             shapes.push(Shape::Geometric(geometric));
                         } else if captured_str.contains("<p:txBody") {
                             match parse_text_box(&captured_str, slide_id, slide_rels, ledger) {
-                                Ok(text_box) => shapes.push(Shape::TextBox(text_box)),
+                                Ok(mut text_box) => {
+                                    if let Some(frame) = inheritance.text_frame(&captured_str) {
+                                        text_box.frame = frame;
+                                    }
+                                    shapes.push(Shape::TextBox(text_box));
+                                }
                                 Err(err) => {
                                     ledger.add(LossWarning::new(
                                         slide_id,
@@ -506,7 +573,9 @@ fn parse_slide(
                             }));
                         }
                     } else if local == "graphicFrame" {
-                        if let Some(table) = parse_table(&captured_str, slide_id, ledger) {
+                        if let Some(table) =
+                            parse_table(&captured_str, slide_id, slide_rels, ledger)
+                        {
                             shapes.push(Shape::Table(table));
                         } else if let Some(chart) = parse_chart_frame(
                             &captured_str,
@@ -597,6 +666,7 @@ fn parse_slide(
         id: String::new(),
         notes: String::new(),
         shapes,
+        background: None,
         animation,
         transition,
         rich_notes: None,
@@ -652,11 +722,155 @@ where
     Ok(())
 }
 
-fn parse_text_box(
+fn read_paragraph_extension(e: &BytesStart<'_>, style: &mut ParagraphStyle) {
+    style.heading = match attr_by_local_name(e, "heading").as_deref() {
+        Some("h1") => Some(HeadingLevel::H1),
+        Some("h2") => Some(HeadingLevel::H2),
+        Some("h3") => Some(HeadingLevel::H3),
+        Some("h4") => Some(HeadingLevel::H4),
+        Some("h5") => Some(HeadingLevel::H5),
+        Some("h6") => Some(HeadingLevel::H6),
+        _ => None,
+    };
+    style.blockquote = parse_bool_attr(e, "blockquote").unwrap_or(false);
+    style.code_block = parse_bool_attr(e, "codeBlock").unwrap_or(false);
+    style.code_step_ranges = attr_by_local_name(e, "codeStepRanges");
+}
+
+#[derive(Clone, Copy)]
+enum ParagraphLayoutElement {
+    LineSpacing,
+    SpaceBefore,
+    SpaceAfter,
+    TabList,
+}
+
+impl ParagraphLayoutElement {
+    fn from_xml(local: &str) -> Option<Self> {
+        match local {
+            "lnSpc" => Some(Self::LineSpacing),
+            "spcBef" => Some(Self::SpaceBefore),
+            "spcAft" => Some(Self::SpaceAfter),
+            "tabLst" => Some(Self::TabList),
+            _ => None,
+        }
+    }
+
+    fn spacing(self, style: &mut ParagraphStyle) -> Option<&mut Option<ParagraphSpacing>> {
+        match self {
+            Self::LineSpacing => Some(&mut style.line_spacing),
+            Self::SpaceBefore => Some(&mut style.space_before),
+            Self::SpaceAfter => Some(&mut style.space_after),
+            Self::TabList => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParagraphLayoutReader {
+    depth: usize,
+    current: Option<ParagraphLayoutElement>,
+    saw_spacing_value: bool,
+    malformed: bool,
+}
+
+impl ParagraphLayoutReader {
+    fn start(&mut self, local: &str, e: &BytesStart<'_>, style: &mut ParagraphStyle, empty: bool) {
+        match self.depth {
+            0 => {
+                self.current = ParagraphLayoutElement::from_xml(local);
+                self.saw_spacing_value = false;
+                if matches!(self.current, Some(ParagraphLayoutElement::TabList)) {
+                    if style.tab_stops.is_some() {
+                        self.malformed = true;
+                    }
+                    style.tab_stops.get_or_insert_with(Vec::new);
+                }
+            }
+            1 => {
+                if let Some(current) = self.current {
+                    if let Some(target) = current.spacing(style) {
+                        let spacing = match (local, parse_attr_u32(e, "val")) {
+                            ("spcPts", Some(value)) => Some(ParagraphSpacing::Points(value)),
+                            ("spcPct", Some(value)) => Some(ParagraphSpacing::Percent(value)),
+                            _ => None,
+                        };
+                        self.malformed |=
+                            self.saw_spacing_value || spacing.is_none() || target.is_some();
+                        self.saw_spacing_value = true;
+                        if target.is_none() {
+                            *target = spacing;
+                        }
+                    } else if let ("tab", Some(tab), Some(stops)) =
+                        (local, parse_tab_stop(e), &mut style.tab_stops)
+                    {
+                        stops.push(tab);
+                    } else {
+                        self.malformed = true;
+                    }
+                }
+            }
+            _ if self.current.is_some() => self.malformed = true,
+            _ => {}
+        }
+        self.depth += 1;
+        if empty {
+            self.end();
+        }
+    }
+
+    fn end(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            if let Some(element) = self.current.take() {
+                self.malformed |=
+                    !matches!(element, ParagraphLayoutElement::TabList) && !self.saw_spacing_value;
+            }
+        }
+    }
+}
+
+fn parse_tab_stop(e: &BytesStart<'_>) -> Option<TabStop> {
+    let position = attr_by_local_name(e, "pos")?.parse().ok()?;
+    let alignment = match attr_by_local_name(e, "algn").as_deref() {
+        Some("l") => TabAlignment::Left,
+        Some("ctr") => TabAlignment::Center,
+        Some("r") => TabAlignment::Right,
+        Some("dec") => TabAlignment::Decimal,
+        _ => return None,
+    };
+    Some(TabStop {
+        position,
+        alignment,
+    })
+}
+
+fn read_default_tab_size(
+    e: &BytesStart<'_>,
+    style: &mut ParagraphStyle,
+    layout: &mut ParagraphLayoutReader,
+) {
+    if let Some(value) = attr_by_local_name(e, "defTabSz") {
+        style.default_tab_size = value.parse().ok();
+        layout.malformed |= style.default_tab_size.is_none();
+    }
+}
+
+pub(crate) fn parse_text_box(
     xml: &str,
     slide_id: &str,
     slide_rels: &SlideRels,
     ledger: &mut LossLedger,
+) -> Result<TextBox> {
+    parse_text_body(xml, slide_id, slide_rels, ledger, true)
+}
+
+fn parse_text_body(
+    xml: &str,
+    slide_id: &str,
+    slide_rels: &SlideRels,
+    ledger: &mut LossLedger,
+    infer_code_from_font: bool,
 ) -> Result<TextBox> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -665,7 +879,7 @@ fn parse_text_box(
     let mut paragraphs = Vec::new();
     let mut frame: Option<Rect> = None;
 
-    let mut current_paragraph: Option<(Vec<Run>, ListStyle, u32)> = None;
+    let mut current_paragraph: Option<(Vec<Run>, ListStyle, u32, ParagraphAlignment)> = None;
     let mut current_run_text = String::new();
     let mut current_run_bold = false;
     let mut current_run_italic = false;
@@ -675,6 +889,10 @@ fn parse_text_box(
     let mut current_run_hlink_rid: Option<String> = None;
     let mut current_run_font: Option<String> = None;
     let mut current_run_code = false;
+    let mut explicit_run_code = None;
+    let mut paragraph_extra = ParagraphStyle::default();
+    let mut paragraph_layout = ParagraphLayoutReader::default();
+    let mut in_style_extension = false;
     let mut current_run_size = None;
     let mut current_run_color: Option<Color> = None;
     let mut in_run_properties = false;
@@ -690,6 +908,9 @@ fn parse_text_box(
         match reader.read_event_into(&mut buf)? {
             Event::Start(e) => {
                 let local = qname_str(e.name());
+                if in_ppr {
+                    paragraph_layout.start(&local, &e, &mut paragraph_extra, false);
+                }
                 match local.as_str() {
                     "xfrm" => in_xfrm = true,
                     "off" if in_xfrm => {
@@ -704,12 +925,35 @@ fn parse_text_box(
                             parse_attr_f64(&e, "cy").unwrap_or(0.0),
                         ));
                     }
-                    "p" => current_paragraph = Some((Vec::new(), ListStyle::None, 0)),
+                    "p" => {
+                        paragraph_extra = ParagraphStyle::default();
+                        current_paragraph =
+                            Some((Vec::new(), ListStyle::None, 0, ParagraphAlignment::Left))
+                    }
                     "pPr" => {
                         in_ppr = true;
+                        read_default_tab_size(&e, &mut paragraph_extra, &mut paragraph_layout);
                         if let Some(ref mut para) = current_paragraph {
                             para.2 = parse_attr_u32(&e, "lvl").unwrap_or(0);
+                            para.3 = match attr_by_local_name(&e, "algn").as_deref() {
+                                Some("ctr") => ParagraphAlignment::Center,
+                                Some("r") => ParagraphAlignment::Right,
+                                _ => ParagraphAlignment::Left,
+                            };
                         }
+                    }
+                    "ext"
+                        if (in_ppr || in_run_properties)
+                            && attr_by_local_name(&e, "uri").as_deref()
+                                == Some(crate::TEXT_STYLE_EXTENSION_URI) =>
+                    {
+                        in_style_extension = true
+                    }
+                    "paragraph" if in_ppr && in_style_extension => {
+                        read_paragraph_extension(&e, &mut paragraph_extra)
+                    }
+                    "run" if in_run_properties && in_style_extension => {
+                        explicit_run_code = parse_bool_attr(&e, "code")
                     }
                     "buAutoNum" if in_ppr => {
                         if let Some(ref mut para) = current_paragraph {
@@ -726,7 +970,7 @@ fn parse_text_box(
                             para.1 = ListStyle::None;
                         }
                     }
-                    "r" => {
+                    "r" | "fld" | "br" => {
                         current_run_text.clear();
                         current_run_bold = false;
                         current_run_italic = false;
@@ -736,6 +980,7 @@ fn parse_text_box(
                         current_run_hlink_rid = None;
                         current_run_font = None;
                         current_run_code = false;
+                        explicit_run_code = None;
                         current_run_size = None;
                         current_run_color = None;
                     }
@@ -775,6 +1020,9 @@ fn parse_text_box(
             }
             Event::Empty(e) => {
                 let local = qname_str(e.name());
+                if in_ppr {
+                    paragraph_layout.start(&local, &e, &mut paragraph_extra, true);
+                }
                 match local.as_str() {
                     "off" if in_xfrm => {
                         off = Some((
@@ -788,6 +1036,11 @@ fn parse_text_box(
                             parse_attr_f64(&e, "cy").unwrap_or(0.0),
                         ));
                     }
+                    "br" => {
+                        if let Some(ref mut para) = current_paragraph {
+                            para.0.push(Run::new("\n"));
+                        }
+                    }
                     "p" => {
                         paragraphs.push(Paragraph {
                             runs: Vec::new(),
@@ -796,9 +1049,21 @@ fn parse_text_box(
                         });
                     }
                     "pPr" => {
+                        read_default_tab_size(&e, &mut paragraph_extra, &mut paragraph_layout);
                         if let Some(ref mut para) = current_paragraph {
                             para.2 = parse_attr_u32(&e, "lvl").unwrap_or(0);
+                            para.3 = match attr_by_local_name(&e, "algn").as_deref() {
+                                Some("ctr") => ParagraphAlignment::Center,
+                                Some("r") => ParagraphAlignment::Right,
+                                _ => ParagraphAlignment::Left,
+                            };
                         }
+                    }
+                    "paragraph" if in_ppr && in_style_extension => {
+                        read_paragraph_extension(&e, &mut paragraph_extra)
+                    }
+                    "run" if in_run_properties && in_style_extension => {
+                        explicit_run_code = parse_bool_attr(&e, "code")
                     }
                     "buAutoNum" if in_ppr => {
                         if let Some(ref mut para) = current_paragraph {
@@ -867,6 +1132,9 @@ fn parse_text_box(
             }
             Event::End(e) => {
                 let local = qname_str(e.name());
+                if in_ppr && local != "pPr" {
+                    paragraph_layout.end();
+                }
                 match local.as_str() {
                     "xfrm" => {
                         in_xfrm = false;
@@ -877,22 +1145,30 @@ fn parse_text_box(
                         ext = None;
                     }
                     "p" => {
-                        if let Some((runs, list_style, indent_level)) = current_paragraph.take() {
+                        if let Some((runs, list_style, indent_level, alignment)) =
+                            current_paragraph.take()
+                        {
                             paragraphs.push(Paragraph {
                                 runs,
                                 list_style,
                                 style: ParagraphStyle {
                                     indent_level,
-                                    ..Default::default()
+                                    alignment,
+                                    ..std::mem::take(&mut paragraph_extra)
                                 },
                             });
                         }
                     }
+                    "ext" if in_style_extension => in_style_extension = false,
                     "pPr" => in_ppr = false,
                     "rPr" => in_run_properties = false,
-                    "r" => {
+                    "r" | "fld" | "br" => {
                         if let Some(ref mut para) = current_paragraph {
-                            let text = std::mem::take(&mut current_run_text);
+                            let text = if local == "br" {
+                                "\n".to_string()
+                            } else {
+                                std::mem::take(&mut current_run_text)
+                            };
                             let link = resolve_hlink(
                                 current_run_hlink_rid.take().as_deref(),
                                 slide_id,
@@ -907,7 +1183,8 @@ fn parse_text_box(
                                 strikethrough: current_run_strikethrough,
                                 vertical_align: current_run_vertical_align,
                                 link,
-                                code: current_run_code,
+                                code: explicit_run_code
+                                    .unwrap_or(infer_code_from_font && current_run_code),
                                 font_family: current_run_font.take(),
                                 color: current_run_color.take(),
                                 font_size: current_run_size.take(),
@@ -929,6 +1206,17 @@ fn parse_text_box(
             _ => {}
         }
         buf.clear();
+    }
+
+    const UNSUPPORTED_LAYOUT: &str =
+        "A text paragraph contains malformed or unsupported spacing or tab settings.";
+    if paragraph_layout.malformed
+        && !ledger
+            .warnings()
+            .iter()
+            .any(|warning| warning.slide_id == slide_id && warning.message == UNSUPPORTED_LAYOUT)
+    {
+        ledger.add(LossWarning::new(slide_id, UNSUPPORTED_LAYOUT));
     }
 
     Ok(TextBox {
@@ -1303,6 +1591,18 @@ fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|p| p + from)
 }
 
+/// Extracts the modeled picture properties needed to preserve unchanged XML.
+pub(crate) fn original_picture_properties(
+    captured: &str,
+) -> (Transform, Option<Crop>, Option<String>) {
+    let props = parse_shape_props(captured);
+    (
+        props.transform.unwrap_or_default(),
+        props.src_rect,
+        props.blip_embed,
+    )
+}
+
 /// Parses a captured `p:pic` element into an [`ImageShape`].
 ///
 /// Returns `None` when the picture has no resolvable `r:embed` relationship
@@ -1373,26 +1673,23 @@ struct TableParseState {
     in_grid: bool,
     in_tr: bool,
     in_tc: bool,
-    in_txbody: bool,
-    in_p: bool,
-    in_r: bool,
-    in_t: bool,
+    text_start: Option<usize>,
+    text_body: Option<std::ops::Range<usize>>,
     in_tcpr: bool,
     column_widths: Vec<f64>,
     header_row: bool,
     rows: Vec<TableRow>,
     row_height: f64,
     row_cells: Vec<TableCell>,
-    cell_text: String,
     cell_fill: Option<Color>,
-    cell_align: CellAlign,
-    cell_align_set: bool,
-    cell_has_rich: bool,
+    unsupported_text: bool,
+    in_default_text_properties: bool,
+    paragraph_margins: Option<(u32, Option<f64>, Option<f64>)>,
+    paragraph_has_bullet: bool,
     edge_left: Option<BorderEdge>,
     edge_right: Option<BorderEdge>,
     edge_top: Option<BorderEdge>,
     edge_bottom: Option<BorderEdge>,
-    run_marks: bool,
     cur_side: Option<BorderSide>,
     border_w: f64,
     border_color: Option<Color>,
@@ -1400,7 +1697,12 @@ struct TableParseState {
 }
 
 /// Handles a start (or empty) element during table parsing.
-fn table_start(e: &BytesStart<'_>, st: &mut TableParseState) {
+fn table_start(
+    e: &BytesStart<'_>,
+    position: usize,
+    st: &mut TableParseState,
+    slide_rels: &SlideRels,
+) {
     let local = qname_str(e.name());
     match local.as_str() {
         "xfrm" => {
@@ -1432,41 +1734,87 @@ fn table_start(e: &BytesStart<'_>, st: &mut TableParseState) {
         }
         "tc" if st.in_tr => {
             st.in_tc = true;
-            st.cell_text.clear();
+            st.text_start = None;
+            st.text_body = None;
             st.cell_fill = None;
-            st.cell_align = CellAlign::Left;
-            st.cell_align_set = false;
-            st.cell_has_rich = false;
+            st.unsupported_text = false;
+            st.in_default_text_properties = false;
+            st.paragraph_margins = None;
             st.edge_left = None;
             st.edge_right = None;
             st.edge_top = None;
             st.edge_bottom = None;
         }
-        "txBody" if st.in_tc => st.in_txbody = true,
-        "p" if st.in_txbody => st.in_p = true,
-        "pPr" if st.in_p => {
-            if !st.cell_align_set {
-                if let Some(a) = attr_by_local_name(e, "algn") {
-                    st.cell_align = parse_algn(&a);
-                    st.cell_align_set = true;
-                }
-            }
+        "txBody" if st.in_tc => st.text_start = Some(position),
+        "pPr" if st.text_start.is_some() => {
+            st.unsupported_text |= attr_by_local_name(e, "algn")
+                .is_some_and(|alignment| !matches!(alignment.as_str(), "l" | "ctr" | "r"));
+            let level = parse_attr_u32(e, "lvl").unwrap_or(0);
+            st.unsupported_text |=
+                level > 8 || parse_attr_f64(e, "marR").is_some_and(|margin| margin != 0.0);
+            st.paragraph_margins = Some((
+                level,
+                parse_attr_f64(e, "marL"),
+                parse_attr_f64(e, "indent"),
+            ));
+            st.paragraph_has_bullet = false;
         }
-        "r" if st.in_p => {
-            st.in_r = true;
-            st.run_marks = false;
+        "buChar" if st.paragraph_margins.is_some() => {
+            st.paragraph_has_bullet = true;
+            st.unsupported_text |= attr_by_local_name(e, "char").as_deref() != Some("•");
         }
-        "rPr" if st.in_r => {
-            let b = parse_bool_attr(e, "b").unwrap_or(false);
-            let i = parse_bool_attr(e, "i").unwrap_or(false);
-            let u = parse_underline_attr(e);
-            let s = parse_strikethrough_attr(e);
-            let va = !matches!(parse_vertical_align_attr(e), VerticalAlign::Baseline);
-            if b || i || u || s || va {
-                st.run_marks = true;
-            }
+        "buAutoNum" if st.paragraph_margins.is_some() => {
+            st.paragraph_has_bullet = true;
+            st.unsupported_text |= attr_by_local_name(e, "type").as_deref() != Some("arabicPeriod")
+                || parse_attr_u32(e, "startAt").is_some_and(|start| start != 1);
         }
-        "t" if st.in_r => st.in_t = true,
+        "buClr" | "buSzPct" | "buSzPts" | "buFont" if st.paragraph_margins.is_some() => {
+            st.unsupported_text = true;
+        }
+        "lnSpc" | "spcBef" | "spcAft" | "tabLst"
+            if st.text_start.is_some() && st.paragraph_margins.is_none() =>
+        {
+            // Text-body list defaults are separate from explicit paragraph layout.
+            st.unsupported_text = true;
+        }
+        "defPPr" | "lvl1pPr" | "lvl2pPr" | "lvl3pPr" | "lvl4pPr" | "lvl5pPr" | "lvl6pPr"
+        | "lvl7pPr" | "lvl8pPr" | "lvl9pPr"
+            if st.text_start.is_some() && attr_by_local_name(e, "defTabSz").is_some() =>
+        {
+            st.unsupported_text = true;
+        }
+        "defRPr" if st.text_start.is_some() => {
+            st.in_default_text_properties = true;
+            st.unsupported_text |= e.attributes().flatten().any(|attr| {
+                matches!(
+                    attr.key.local_name().as_ref(),
+                    b"sz"
+                        | b"b"
+                        | b"i"
+                        | b"u"
+                        | b"strike"
+                        | b"baseline"
+                        | b"spc"
+                        | b"kern"
+                        | b"cap"
+                )
+            });
+        }
+        "latin" | "ea" | "cs" | "solidFill" if st.in_default_text_properties => {
+            st.unsupported_text = true;
+        }
+        "hlinkClick" if st.text_start.is_some() => {
+            st.unsupported_text |= !rel_attribute(e, "id")
+                .is_some_and(|rid| slide_rels.hyperlink_by_rid.contains_key(&rid));
+        }
+        // These native text features are outside the rich-text model. The
+        // text of a field still imports as a run, and the ledger flags the
+        // formatting or field behavior that a rewritten table cannot keep.
+        "fld" | "schemeClr" | "sysClr" | "prstClr" | "hlinkMouseOver" | "buBlip"
+            if st.text_start.is_some() =>
+        {
+            st.unsupported_text = true
+        }
         "tcPr" if st.in_tc => st.in_tcpr = true,
         "lnL" if st.in_tcpr => {
             st.cur_side = Some(BorderSide::Left);
@@ -1512,9 +1860,8 @@ fn table_start(e: &BytesStart<'_>, st: &mut TableParseState) {
     }
 }
 
-/// Handles an end element during table parsing, finalizing rows, cells, and
-/// border edges. A rich-text run inside a cell records a loss warning.
-fn table_end(local: &str, st: &mut TableParseState, ledger: &mut LossLedger, slide_id: &str) {
+/// Handles an end element during table parsing, finalizing rows and border edges.
+fn table_end(local: &str, position: usize, st: &mut TableParseState) {
     match local {
         "xfrm" => st.in_xfrm = false,
         "tblGrid" => st.in_grid = false,
@@ -1541,28 +1888,29 @@ fn table_end(local: &str, st: &mut TableParseState, ledger: &mut LossLedger, sli
                     right: st.edge_right.take(),
                 })
             };
-            if st.cell_has_rich {
-                ledger.add(LossWarning::new(
-                    slide_id,
-                    "table cell rich text collapsed to plain text".to_string(),
-                ));
-            }
             st.row_cells.push(TableCell {
-                text: std::mem::take(&mut st.cell_text),
                 fill: st.cell_fill.take().map(Fill::Solid),
                 borders,
-                align: st.cell_align,
+                ..TableCell::default()
             });
         }
-        "txBody" => st.in_txbody = false,
-        "p" => st.in_p = false,
-        "r" if st.in_r => {
-            st.in_r = false;
-            if st.run_marks {
-                st.cell_has_rich = true;
+        "txBody" if st.in_tc => {
+            st.text_body = st.text_start.take().map(|start| start..position);
+        }
+        "defRPr" => st.in_default_text_properties = false,
+        "pPr" => {
+            if let Some((level, left, indent)) = st.paragraph_margins.take() {
+                let expected_left =
+                    f64::from(level.min(8) + u32::from(st.paragraph_has_bullet)) * 360_000.0;
+                let expected_indent = if st.paragraph_has_bullet {
+                    -360_000.0
+                } else {
+                    0.0
+                };
+                st.unsupported_text |= left.is_some_and(|value| value != expected_left)
+                    || indent.is_some_and(|value| value != expected_indent);
             }
         }
-        "t" => st.in_t = false,
         "tcPr" => st.in_tcpr = false,
         "lnL" | "lnR" | "lnT" | "lnB" if st.cur_side.is_some() => {
             if let Some(side) = st.cur_side.take() {
@@ -1585,46 +1933,61 @@ fn table_end(local: &str, st: &mut TableParseState, ledger: &mut LossLedger, sli
     }
 }
 
-/// Maps an OOXML `@algn` value to a [`CellAlign`].
-fn parse_algn(val: &str) -> CellAlign {
-    match val {
-        "ctr" => CellAlign::Center,
-        "r" => CellAlign::Right,
-        _ => CellAlign::Left,
-    }
-}
-
 /// Parses a captured `<p:graphicFrame>` element into a [`TableShape`].
 ///
 /// Returns `Some(table)` when the frame carries a `<a:tbl>` and it can be
 /// modeled (clamping + warning when it exceeds the 50x50 cap). Returns `None`
 /// when the frame has no `<a:tbl>` (e.g. a chart or SmartArt) or is malformed,
 /// so the caller preserves it as an opaque passthrough object.
-fn parse_table(captured: &str, slide_id: &str, ledger: &mut LossLedger) -> Option<TableShape> {
+fn parse_table(
+    captured: &str,
+    slide_id: &str,
+    slide_rels: &SlideRels,
+    ledger: &mut LossLedger,
+) -> Option<TableShape> {
     let mut reader = Reader::from_str(captured);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut st = TableParseState::default();
 
-    while let Ok(ev) = reader.read_event_into(&mut buf) {
-        match ev {
-            Event::Start(ref e) => table_start(e, &mut st),
+    loop {
+        let start = reader.buffer_position() as usize;
+        let ev = reader.read_event_into(&mut buf).ok()?;
+        let end = reader.buffer_position() as usize;
+        let local = match ev {
+            Event::Start(ref e) => {
+                table_start(e, start, &mut st, slide_rels);
+                None
+            }
             Event::Empty(ref e) => {
-                table_start(e, &mut st);
-                let local = qname_str(e.name());
-                table_end(&local, &mut st, ledger, slide_id);
+                table_start(e, start, &mut st, slide_rels);
+                Some(qname_str(e.name()))
             }
-            Event::End(ref e) => {
-                let local = qname_str(e.name());
-                table_end(&local, &mut st, ledger, slide_id);
-            }
-            Event::Text(ref t) => {
-                if st.in_t {
-                    st.cell_text.push_str(&t.unescape().unwrap_or_default());
+            Event::End(ref e) => Some(qname_str(e.name())),
+            Event::Eof => break,
+            _ => None,
+        };
+        if let Some(local) = local {
+            table_end(&local, end, &mut st);
+            if local == "tc" {
+                if let (Some(cell), Some(body)) = (st.row_cells.last_mut(), st.text_body.take()) {
+                    // Legacy text boxes inferred inline code from a monospace
+                    // font. Table cells have never used that convention.
+                    let parsed =
+                        parse_text_body(&captured[body], slide_id, slide_rels, ledger, false)
+                            .ok()?;
+                    cell.set_rich_text(parsed.paragraphs);
+                    const UNSUPPORTED: &str =
+                        "A table cell contains unsupported text formatting or field behavior.";
+                    if st.unsupported_text
+                        && !ledger.warnings().iter().any(|warning| {
+                            warning.slide_id == slide_id && warning.message == UNSUPPORTED
+                        })
+                    {
+                        ledger.add(LossWarning::new(slide_id, UNSUPPORTED));
+                    }
                 }
             }
-            Event::Eof => break,
-            _ => {}
         }
         buf.clear();
     }
@@ -1698,174 +2061,6 @@ pub(crate) fn extract_blip_embed(captured: &str) -> Option<String> {
     parse_shape_props(captured).blip_embed
 }
 
-fn load_slide_notes(
-    archive: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
-    slide_path: &str,
-) -> Result<String> {
-    let rels_path = rels_path_for(slide_path);
-    let rels_xml = read_entry_to_string(archive, &rels_path)?;
-    let rels = parse_rels(&rels_xml)?;
-    let Some(notes_rel) = find_rel_by_type(&rels, REL_TYPE_NOTES_SLIDE) else {
-        return Ok(String::new());
-    };
-    let base = base_dir(slide_path);
-    let notes_path = notes_rel
-        .resolve(&base)
-        .ok_or_else(|| Error::MissingPart("notes slide".to_string()))?;
-    let notes_xml = read_entry_to_string(archive, &notes_path)?;
-    Ok(extract_notes_text(&notes_xml))
-}
-
-fn extract_notes_text(xml: &str) -> String {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut buf = Vec::new();
-
-    let mut in_tx_body = false;
-    let mut tx_body_depth = 0usize;
-    let mut paragraph_texts: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let mut in_text = false;
-    let mut depth = 0usize;
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                depth += 1;
-                let local = qname_str(e.name());
-                if local == "txBody" {
-                    in_tx_body = true;
-                    tx_body_depth = depth;
-                } else if local == "p" && in_tx_body && depth == tx_body_depth + 1 {
-                    current.clear();
-                } else if local == "t" {
-                    in_text = true;
-                }
-            }
-            Ok(Event::Empty(e)) => {
-                let local = qname_str(e.name());
-                if local == "p" && in_tx_body && depth == tx_body_depth + 1 {
-                    paragraph_texts.push(String::new());
-                }
-            }
-            Ok(Event::Text(t)) => {
-                if in_text {
-                    current.push_str(&t.unescape().unwrap_or_default());
-                }
-            }
-            Ok(Event::End(e)) => {
-                let local = qname_str(e.name());
-                if local == "txBody" && depth == tx_body_depth {
-                    in_tx_body = false;
-                } else if local == "p" && in_tx_body && depth == tx_body_depth + 1 {
-                    paragraph_texts.push(std::mem::take(&mut current));
-                } else if local == "t" {
-                    in_text = false;
-                }
-                depth -= 1;
-            }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-
-    paragraph_texts.join("\n")
-}
-
-fn parse_theme(xml: &str) -> Result<Theme> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-
-    let mut colors: HashMap<String, Color> = HashMap::new();
-    let mut major_font: Option<String> = None;
-    let mut minor_font: Option<String> = None;
-
-    let mut current_scheme_color: Option<String> = None;
-    let mut in_major_font = false;
-    let mut in_minor_font = false;
-
-    loop {
-        match reader.read_event_into(&mut buf)? {
-            Event::Start(e) | Event::Empty(e) => {
-                let local = qname_str(e.name());
-                match local.as_str() {
-                    "dk1" | "lt1" | "dk2" | "lt2" | "accent1" | "accent2" | "accent3"
-                    | "accent4" | "accent5" | "accent6" | "hlink" | "folHlink" | "tx1" | "tx2"
-                    | "bg1" | "bg2" => {
-                        current_scheme_color = Some(local);
-                    }
-                    "srgbClr" => {
-                        if let Some(key) = &current_scheme_color {
-                            if let Some(hex) = attr_by_local_name(&e, "val") {
-                                if let Some(color) = parse_hex_color(&hex) {
-                                    colors.insert(key.clone(), color);
-                                }
-                            }
-                        }
-                    }
-                    "sysClr" => {
-                        if let Some(key) = &current_scheme_color {
-                            if let Some(hex) = attr_by_local_name(&e, "lastClr") {
-                                if let Some(color) = parse_hex_color(&hex) {
-                                    colors.insert(key.clone(), color);
-                                }
-                            }
-                        }
-                    }
-                    "majorFont" => in_major_font = true,
-                    "minorFont" => in_minor_font = true,
-                    "latin" => {
-                        if let Some(face) = attr_by_local_name(&e, "typeface") {
-                            if in_major_font && major_font.is_none() {
-                                major_font = Some(face);
-                            } else if in_minor_font && minor_font.is_none() {
-                                minor_font = Some(face);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Event::End(e) => {
-                let local = qname_str(e.name());
-                if local == "clrScheme" || current_scheme_color.as_deref() == Some(local.as_str()) {
-                    current_scheme_color = None;
-                }
-                if local == "majorFont" {
-                    in_major_font = false;
-                }
-                if local == "minorFont" {
-                    in_minor_font = false;
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-
-    let background = colors
-        .get("lt1")
-        .or_else(|| colors.get("bg1"))
-        .copied()
-        .unwrap_or(Color::white());
-    let accent = colors
-        .get("accent1")
-        .copied()
-        .unwrap_or(Color::rgb(0, 112, 192));
-
-    Ok(Theme {
-        background,
-        heading_font: major_font.unwrap_or_else(|| "Calibri".to_string()),
-        body_font: minor_font.unwrap_or_else(|| "Calibri".to_string()),
-        accent_color: accent,
-        high_contrast: false,
-    })
-}
-
 fn extract_id(xml: &str, fallback_index: usize) -> String {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -1890,6 +2085,11 @@ fn extract_id(xml: &str, fallback_index: usize) -> String {
         buf.clear();
     }
     format!("shape-{fallback_index}")
+}
+
+pub(crate) fn is_positional_shape_id(id: &str) -> bool {
+    id.strip_prefix("shape-")
+        .is_some_and(|index| index.parse::<usize>().is_ok())
 }
 
 pub(crate) fn qname_str(q: QName) -> String {
@@ -2017,7 +2217,7 @@ fn parse_attr_u32(e: &BytesStart<'_>, name: &str) -> Option<u32> {
     attr_by_local_name(e, name)?.parse().ok()
 }
 
-fn is_code_font(typeface: &str) -> bool {
+pub(crate) fn is_code_font(typeface: &str) -> bool {
     let lower = typeface.to_ascii_lowercase();
     [
         "consolas",
@@ -2035,7 +2235,7 @@ fn is_code_font(typeface: &str) -> bool {
     .any(|name| lower.contains(name))
 }
 
-fn parse_hex_color(hex: &str) -> Option<Color> {
+pub(crate) fn parse_hex_color(hex: &str) -> Option<Color> {
     let hex = hex.trim_start_matches('#');
     let b = hex.as_bytes();
     if b.len() == 6 && b.iter().all(|c| c.is_ascii_hexdigit()) {

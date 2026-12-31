@@ -34,14 +34,33 @@ export interface SlideSectionDto {
 /** Heading level for a paragraph style. */
 export type HeadingLevelDto = 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6'
 
+/** Point values use hundredths of a point. Percent values use thousandths of a percent. */
+export type ParagraphSpacingDto = { points: number } | { percent: number }
+
+export type TabAlignmentDto = 'left' | 'center' | 'right' | 'decimal'
+
+export interface TabStopDto {
+  /** Signed position in EMU from the paragraph's left edge. */
+  position: number
+  alignment: TabAlignmentDto
+}
+
 /** Paragraph-level style. */
 export interface ParagraphStyleDto {
+  /** Omitted by decks created before paragraph alignment was supported. */
+  alignment?: 'left' | 'center' | 'right'
   heading?: HeadingLevelDto
   blockquote: boolean
   codeBlock: boolean
   /** Stepped code highlighting ranges for a code block (e.g. '1-3|4|5,7'). */
   codeStepRanges?: string
   indentLevel: number
+  lineSpacing?: ParagraphSpacingDto
+  spaceBefore?: ParagraphSpacingDto
+  spaceAfter?: ParagraphSpacingDto
+  /** Default tab interval in EMU. */
+  defaultTabSize?: number
+  tabStops?: TabStopDto[]
 }
 
 /** Inline text run. */
@@ -151,6 +170,7 @@ export interface ImageShapeSnapshot {
   id?: string
   transform: TransformDto
   mediaRef: string
+  altText?: string | null
   crop?: CropDto
 }
 
@@ -184,6 +204,7 @@ export interface TableBordersDto {
 /** A single cell in a table. */
 export interface TableCellDto {
   text: string
+  richText?: ParagraphDto[]
   fill?: FillDto
   borders?: TableBordersDto
   align: CellAlignDto
@@ -315,6 +336,8 @@ export interface SlideSnapshot {
   id: string
   notes: string
   shapes: ShapeSnapshot[]
+  /** Resolved native slide background, when supplied by the file. */
+  background?: ColorDto
   transition?: TransitionDto
   animation?: AnimationDto
   /** Rich-text speaker notes, when present. When absent, plain notes are used. */

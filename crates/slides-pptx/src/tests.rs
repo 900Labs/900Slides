@@ -6,8 +6,8 @@ use std::io::{Read, Write};
 use slides_core::{
     AddShape, Animation, BuildEffect, BuildStep, Color, DashStyle, Deck, DeleteShape, EditText,
     Fill, GeometricShape, Geometry, InsertImage, InsertSlide, ListStyle, Master, MediaEntry,
-    MediaStore, MoveShape, Outline, Paragraph, PassthroughObject, Rect, Run, SetShapeStyle, Shape,
-    Slide, Style, TextBox, Theme, Transform, Transition, TransitionKind,
+    MediaStore, MoveShape, Outline, Paragraph, PassthroughObject, Rect, Run, SetImageAltText,
+    SetShapeStyle, Shape, Slide, Style, TextBox, Theme, Transform, Transition, TransitionKind,
 };
 use zip::write::{FileOptions, ZipWriter};
 
@@ -216,6 +216,363 @@ fn manifest_xml() -> String {
         .to_string()
 }
 
+fn inheritance_fixture() -> Vec<u8> {
+    let placeholder = |id, kind: &str, index: &str, placement: &str, text: &str| {
+        format!(
+            r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="Placeholder {id}"/><p:cNvSpPr/><p:nvPr><p:ph type="{kind}" {index}/></p:nvPr></p:nvSpPr>{placement}<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"#
+        )
+    };
+    let frame = |x, y, width, height| {
+        format!(
+            r#"<p:spPr><a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{width}" cy="{height}"/></a:xfrm></p:spPr>"#
+        )
+    };
+    let tree = |parts: &[String]| {
+        format!(
+            r#"<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{}</p:spTree>"#,
+            parts.join("")
+        )
+    };
+    let part = |kind: &str, background: &str, shapes: &str, tail: &str| {
+        format!(
+            r#"<p:{kind} xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld>{background}{shapes}</p:cSld>{tail}</p:{kind}>"#
+        )
+    };
+    let relationships = |entries: &[(&str, &str, &str)]| {
+        let rels: String = entries
+            .iter()
+            .map(|(id, kind, target)| {
+                format!(r#"<Relationship Id="{id}" Type="{R_NS}/{kind}" Target="{target}"/>"#)
+            })
+            .collect();
+        format!(
+            r#"<Relationships xmlns="{}">{rels}</Relationships>"#,
+            crate::package::NS_RELATIONSHIPS
+        )
+    };
+    let master_bg = r#"<p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>"#;
+    let layout_bg =
+        r#"<p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFAA"/></a:solidFill></p:bgPr></p:bg>"#;
+    let local_bg =
+        r#"<p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></p:bgPr></p:bg>"#;
+    let gradient_bg = r#"<p:bg><p:bgPr><a:gradFill/></p:bgPr></p:bg>"#;
+    let theme = |accent: &str| {
+        theme_xml()
+            .replace("4472C4", accent)
+            .replace(
+                "</a:themeElements>",
+                r#"<a:fmtScheme><a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements>"#,
+            )
+    };
+    let mut files = vec![
+        ("[Content_Types].xml".to_string(), content_types_xml()),
+        ("_rels/.rels".to_string(), package_rels_xml()),
+        ("customXml/item1.xml".to_string(), manifest_xml()),
+        (
+            "ppt/presentation.xml".to_string(),
+            format!(
+                r#"<p:presentation xmlns:p="{P_NS}" xmlns:r="{R_NS}"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/><p:sldId id="258" r:id="rId3"/><p:sldId id="259" r:id="rId4"/><p:sldId id="260" r:id="rId5"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>"#
+            ),
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels".to_string(),
+            relationships(&[
+                ("rId1", "slide", "slides/slide1.xml"),
+                ("rId2", "slide", "slides/slide2.xml"),
+                ("rId3", "slide", "slides/slide3.xml"),
+                ("rId4", "slide", "slides/slide4.xml"),
+                ("rId5", "slide", "slides/slide5.xml"),
+            ]),
+        ),
+        ("ppt/theme/first.xml".to_string(), theme("112233")),
+        ("ppt/theme/second.xml".to_string(), theme("445566")),
+    ];
+
+    for (name, x, theme_name) in [("first", 12000, "first"), ("second", 42000, "second")] {
+        files.push((
+            format!("ppt/slideMasters/{name}.xml"),
+            part(
+                "sldMaster",
+                master_bg,
+                &tree(&[placeholder(
+                    2,
+                    "title",
+                    "",
+                    &frame(x, 100, 80000, 7000),
+                    "Master title prompt",
+                )]),
+                r#"<p:clrMap bg1="accent1"/>"#,
+            ),
+        ));
+        let theme_path = format!("../theme/{theme_name}.xml");
+        files.push((
+            format!("ppt/slideMasters/_rels/{name}.xml.rels"),
+            relationships(&[("rId1", "theme", &theme_path)]),
+        ));
+    }
+
+    for (name, master, background) in [
+        ("first", "first", ""),
+        ("second", "second", ""),
+        ("third", "first", layout_bg),
+    ] {
+        files.push((
+            format!("ppt/slideLayouts/{name}.xml"),
+            part(
+                "sldLayout",
+                background,
+                &tree(&[
+                    placeholder(2, "ctrTitle", "", "<p:spPr/>", "Layout title prompt"),
+                    placeholder(
+                        3,
+                        "obj",
+                        r#"idx="1""#,
+                        &frame(1500, 10000, 26000, 42000),
+                        "First layout column prompt",
+                    ),
+                    placeholder(
+                        4,
+                        "obj",
+                        r#"idx="2""#,
+                        &frame(32000, 10000, 26000, 42000),
+                        "Second layout column prompt",
+                    ),
+                ]),
+                r#"<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"#,
+            ),
+        ));
+        let master_path = format!("../slideMasters/{master}.xml");
+        files.push((
+            format!("ppt/slideLayouts/_rels/{name}.xml.rels"),
+            relationships(&[("rId1", "slideMaster", &master_path)]),
+        ));
+    }
+
+    let shapes = tree(&[
+        placeholder(2, "ctrTitle", "", "<p:spPr/>", "Source title"),
+        placeholder(3, "obj", r#"idx="2""#, "<p:spPr/>", "Right column"),
+        placeholder(
+            4,
+            "obj",
+            r#"idx="1""#,
+            r#"<p:spPr><a:xfrm><a:off x="1600" y="13000"/></a:xfrm></p:spPr>"#,
+            "Partial override",
+        ),
+    ]);
+    for (number, layout, background, tail) in [
+        (1, "first", "", ""),
+        (2, "second", "", ""),
+        (3, "third", "", ""),
+        (
+            4,
+            "third",
+            local_bg,
+            r#"<p:clrMapOvr><a:overrideClrMapping bg1="accent2"/></p:clrMapOvr>"#,
+        ),
+        (5, "third", gradient_bg, ""),
+    ] {
+        files.push((
+            format!("ppt/slides/slide{number}.xml"),
+            part("sld", background, &shapes, tail),
+        ));
+        let layout_path = format!("../slideLayouts/{layout}.xml");
+        files.push((
+            format!("ppt/slides/_rels/slide{number}.xml.rels"),
+            relationships(&[("rId1", "slideLayout", &layout_path)]),
+        ));
+    }
+    let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, content) in files {
+        writer
+            .start_file(name, FileOptions::<()>::default())
+            .unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+fn placeholder_at(slide: &Slide, index: usize) -> &TextBox {
+    let Shape::TextBox(text) = &slide.shapes[index] else {
+        panic!("expected an editable text placeholder at index {index}");
+    };
+    text
+}
+
+#[test]
+fn pptx_inherits_placeholder_frames_and_opaque_backgrounds_from_each_layout_chain() {
+    let session = load(&inheritance_fixture()).unwrap();
+    let deck = session.deck();
+    assert_eq!(
+        deck.slide_size,
+        Some(slides_core::SlideSize::standard_4_3())
+    );
+    assert_eq!(
+        deck.slides
+            .iter()
+            .map(|slide| slide.background)
+            .collect::<Vec<_>>(),
+        [
+            Some(Color::rgb(0x11, 0x22, 0x33)),
+            Some(Color::rgb(0x44, 0x55, 0x66)),
+            Some(Color::rgb(0xff, 0xff, 0xaa)),
+            Some(Color::rgb(0xed, 0x7d, 0x31)),
+            Some(Color::white()),
+        ]
+    );
+    assert!(session
+        .loss_ledger()
+        .warnings()
+        .iter()
+        .any(|warning| warning.message.contains("unsupported slide background")));
+    assert_eq!(
+        placeholder_at(&deck.slides[0], 0).frame,
+        Rect::new(12000.0, 100.0, 80000.0, 7000.0)
+    );
+    assert_eq!(
+        placeholder_at(&deck.slides[1], 0).frame,
+        Rect::new(42000.0, 100.0, 80000.0, 7000.0)
+    );
+    assert_eq!(
+        placeholder_at(&deck.slides[0], 1).frame,
+        Rect::new(32000.0, 10000.0, 26000.0, 42000.0)
+    );
+    assert_eq!(
+        placeholder_at(&deck.slides[0], 2).frame,
+        Rect::new(1600.0, 13000.0, 26000.0, 42000.0)
+    );
+}
+
+#[test]
+fn editing_moving_and_removing_a_sibling_keeps_native_placeholder_inheritance() {
+    let original = inheritance_fixture();
+    let mut session = load(&original).unwrap();
+    let slide_id = session.deck().slides[0].id.clone();
+    let original_title_frame = placeholder_at(&session.deck().slides[0], 0).frame;
+    session
+        .execute(Box::new(EditText::new(
+            &slide_id,
+            0,
+            0,
+            vec![Run::new("Updated title")],
+        )))
+        .unwrap();
+    let moved_frame = Rect::new(33000.0, 11000.0, 28000.0, 43000.0);
+    session
+        .execute(Box::new(MoveShape::new(
+            &slide_id,
+            1,
+            Transform {
+                frame: moved_frame,
+                rotation: 0.0,
+            },
+        )))
+        .unwrap();
+    session
+        .execute(Box::new(DeleteShape::new(&slide_id, 2)))
+        .unwrap();
+    let saved = save(&session).unwrap();
+    for path in [
+        "ppt/slides/_rels/slide1.xml.rels",
+        "ppt/slideLayouts/first.xml",
+        "ppt/slideLayouts/_rels/first.xml.rels",
+        "ppt/slideMasters/first.xml",
+        "ppt/slideMasters/_rels/first.xml.rels",
+        "ppt/theme/first.xml",
+    ] {
+        assert_eq!(
+            entry_bytes(&original, path),
+            entry_bytes(&saved, path),
+            "{path}"
+        );
+    }
+    let saved_xml = String::from_utf8(entry_bytes(&saved, "ppt/slides/slide1.xml")).unwrap();
+    assert_eq!(saved_xml.matches("<p:ph").count(), 2);
+    let title_xml = saved_xml.split("</p:sp>").next().unwrap();
+    assert!(title_xml.contains("type=\"ctrTitle\""));
+    assert!(!title_xml.contains("<a:xfrm"));
+    let reopened = load(&saved).unwrap();
+    let slide = &reopened.deck().slides[0];
+    assert_eq!(slide.shapes.len(), 2);
+    assert_eq!(placeholder_at(slide, 0).frame, original_title_frame);
+    assert_eq!(
+        placeholder_at(slide, 0).paragraphs[0].runs[0].text,
+        "Updated title"
+    );
+    assert_eq!(placeholder_at(slide, 1).frame, moved_frame);
+    assert!(saved_xml.contains("x=\"33000\" y=\"11000\""));
+}
+
+#[test]
+fn native_slide_size_edits_preserve_slide_parts_and_reopen() {
+    let original = inheritance_fixture();
+    let mut session = load(&original).unwrap();
+    let new_size = slides_core::SlideSize::widescreen_16_10();
+    session
+        .execute(Box::new(slides_core::SetSlideSize::new(Some(
+            new_size.clone(),
+        ))))
+        .unwrap();
+    let bytes = save(&session).unwrap();
+    assert_eq!(
+        entry_bytes(&original, "ppt/slides/slide1.xml"),
+        entry_bytes(&bytes, "ppt/slides/slide1.xml")
+    );
+    assert_eq!(
+        entry_bytes(&original, "ppt/_rels/presentation.xml.rels"),
+        entry_bytes(&bytes, "ppt/_rels/presentation.xml.rels")
+    );
+    assert_eq!(load(&bytes).unwrap().deck().slide_size, Some(new_size));
+
+    session.commit_save(bytes).unwrap();
+    session
+        .execute(Box::new(slides_core::SetSlideSize::new(None)))
+        .unwrap();
+    assert_eq!(
+        load(&save(&session).unwrap()).unwrap().deck().slide_size,
+        Some(slides_core::SlideSize::widescreen_16_9())
+    );
+
+    let mut session = load(&build_minimal_pptx()).unwrap();
+    let size = slides_core::SlideSize::standard_4_3();
+    session
+        .execute(Box::new(slides_core::SetSlideSize::new(Some(size.clone()))))
+        .unwrap();
+    assert_eq!(
+        load(&save(&session).unwrap()).unwrap().deck().slide_size,
+        Some(size)
+    );
+}
+
+#[test]
+fn converted_deck_backgrounds_are_native_and_reopen() {
+    let mut deck = Deck::new();
+    let base = Color::rgb(221, 236, 244);
+    deck.theme.background = base;
+    deck.slides.push(Slide {
+        id: "inherited-source-color".into(),
+        ..Slide::default()
+    });
+    deck.slides.push(Slide {
+        id: "source-slide-color".into(),
+        background: Some(Color::white()),
+        ..Slide::default()
+    });
+    let session = Session::from_converted_deck(deck, LossLedger::new()).unwrap();
+    let bytes = save(&session).unwrap();
+    let first = String::from_utf8(entry_bytes(&bytes, "ppt/slides/slide1.xml")).unwrap();
+    let second = String::from_utf8(entry_bytes(&bytes, "ppt/slides/slide2.xml")).unwrap();
+    assert!(first.contains(r#"<a:srgbClr val="DDECF4"/>"#));
+    assert!(second.contains(r#"<a:srgbClr val="FFFFFF"/>"#));
+    let reopened = load(&bytes).unwrap();
+    assert_eq!(reopened.deck().slides[0].background, Some(base));
+    assert_eq!(reopened.deck().slides[1].background, Some(Color::white()));
+    assert!(reopened
+        .deck()
+        .slides
+        .iter()
+        .all(|slide| slide.shapes.is_empty()));
+}
+
 fn zip_entries(bytes: &[u8]) -> HashSet<String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
     let mut set = HashSet::new();
@@ -299,6 +656,200 @@ fn edit_changes_only_target_slide() {
     );
 }
 
+const WAVE_32_ACCESSIBILITY: &[u8] =
+    include_bytes!("../../slides-fixtures/fixtures/wave-32-accessibility.pptx");
+const NOTES_MASTER_RELS: &str = "ppt/notesMasters/_rels/notesMaster1.xml.rels";
+const WAVE_32_THEME: &str = "ppt/theme/theme1.xml";
+
+#[test]
+fn wave_32_clean_native_save_splits_shared_notes_theme_once() {
+    let source = WAVE_32_ACCESSIBILITY;
+    let mut session = load(source).unwrap();
+    assert!(session.dirty_slides().is_empty());
+    let saved = save(&session).unwrap();
+    let theme_copy = "ppt/theme/theme2.xml";
+    assert_eq!(
+        entry_bytes(&saved, theme_copy),
+        entry_bytes(source, WAVE_32_THEME)
+    );
+    let source_rels = String::from_utf8(entry_bytes(source, NOTES_MASTER_RELS)).unwrap();
+    let expected_rels = source_rels.replace("../theme/theme1.xml", "../theme/theme2.xml");
+    assert_eq!(
+        entry_bytes(&saved, NOTES_MASTER_RELS),
+        expected_rels.as_bytes()
+    );
+    let source_names = zip_entries(source);
+    for name in &source_names {
+        if matches!(
+            name.as_str(),
+            "[Content_Types].xml" | "_rels/.rels" | NOTES_MASTER_RELS
+        ) {
+            continue;
+        }
+        assert_eq!(
+            entry_bytes(&saved, name),
+            entry_bytes(source, name),
+            "{name}"
+        );
+    }
+    let saved_names = zip_entries(&saved);
+    assert_eq!(
+        saved_names.difference(&source_names).count(),
+        2,
+        "only the copied theme and the usual 900Slides manifest are added",
+    );
+    let types = String::from_utf8(entry_bytes(&saved, "[Content_Types].xml")).unwrap();
+    assert_eq!(
+        crate::package::parse_content_types(&types)
+            .unwrap()
+            .content_type_for(theme_copy),
+        Some("application/vnd.openxmlformats-officedocument.theme+xml"),
+    );
+
+    let reopened = load(&saved).unwrap();
+    assert_eq!(reopened.deck().slides, session.deck().slides);
+    assert_eq!(reopened.deck().theme, session.deck().theme);
+    session.commit_save(saved.clone()).unwrap();
+    let saved_again = save(&session).unwrap();
+    assert_eq!(zip_entries(&saved_again), saved_names);
+    for name in saved_names {
+        assert_eq!(
+            entry_bytes(&saved_again, &name),
+            entry_bytes(&saved, &name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn wave_32_first_save_keeps_an_edited_note_when_splitting_the_theme() {
+    let source = WAVE_32_ACCESSIBILITY;
+    let mut session = load(source).unwrap();
+    let id = session.deck().slides[0].id.clone();
+    let paragraphs = vec![Paragraph {
+        runs: vec![Run::new("Wave 34 edited presenter note").bold()],
+        ..Default::default()
+    }];
+    session
+        .execute(Box::new(slides_core::SetRichNotes::new(
+            id,
+            Some(paragraphs.clone()),
+        )))
+        .unwrap();
+    let saved = save(&session).unwrap();
+    let reopened = load(&saved).unwrap();
+    assert_eq!(reopened.deck().slides[0].rich_notes, Some(paragraphs));
+    assert_eq!(
+        entry_bytes(&saved, "ppt/theme/theme2.xml"),
+        entry_bytes(source, WAVE_32_THEME),
+    );
+    for path in [
+        "ppt/slides/slide1.xml",
+        "ppt/notesSlides/notesSlide49.xml",
+        "ppt/charts/chart1.xml",
+    ] {
+        assert_eq!(
+            entry_bytes(&saved, path),
+            entry_bytes(source, path),
+            "{path}"
+        );
+    }
+}
+
+fn wave_32_with_parts(replacements: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+    let mut source = zip::ZipArchive::new(std::io::Cursor::new(WAVE_32_ACCESSIBILITY)).unwrap();
+    let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for index in 0..source.len() {
+        let part = source.by_index(index).unwrap();
+        if !replacements.iter().any(|(name, _)| *name == part.name()) {
+            writer.raw_copy_file(part).unwrap();
+        }
+    }
+    for (name, bytes) in replacements {
+        if let Some(bytes) = bytes {
+            writer
+                .start_file(*name, FileOptions::<()>::default())
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn shared_notes_theme_resolves_aliases_and_preserves_dependency_sidecar() {
+    let source_rels =
+        String::from_utf8(entry_bytes(WAVE_32_ACCESSIBILITY, NOTES_MASTER_RELS)).unwrap();
+    let alias = "/ppt/theme/../theme/./theme1.xml";
+    let notes_rels = source_rels.replace("../theme/theme1.xml", alias);
+    let theme_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>"#;
+    let source = wave_32_with_parts(&[
+        (NOTES_MASTER_RELS, Some(notes_rels.as_bytes())),
+        ("ppt/theme/_rels/theme1.xml.rels", Some(theme_rels)),
+        ("ppt/theme/Theme2.xml", Some(b"preserve this existing part")),
+        (
+            "ppt/theme/_rels/theme3.xml.rels",
+            Some(b"preserve this existing sidecar"),
+        ),
+    ]);
+    let saved = save(&load(&source).unwrap()).unwrap();
+    assert_eq!(
+        entry_bytes(&saved, NOTES_MASTER_RELS),
+        notes_rels.replace(alias, "../theme/theme4.xml").as_bytes()
+    );
+    assert_eq!(
+        entry_bytes(&saved, "ppt/theme/theme4.xml"),
+        entry_bytes(&source, WAVE_32_THEME)
+    );
+    assert_eq!(
+        entry_bytes(&saved, "ppt/theme/_rels/theme4.xml.rels"),
+        theme_rels
+    );
+    for name in [
+        "ppt/theme/_rels/theme1.xml.rels",
+        "ppt/theme/Theme2.xml",
+        "ppt/theme/_rels/theme3.xml.rels",
+        "ppt/media/image1.png",
+    ] {
+        assert_eq!(
+            entry_bytes(&saved, name),
+            entry_bytes(&source, name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn native_save_leaves_independent_missing_external_and_malformed_notes_theme_relationships() {
+    let source_rels =
+        String::from_utf8(entry_bytes(WAVE_32_ACCESSIBILITY, NOTES_MASTER_RELS)).unwrap();
+    let external = source_rels.replace("Target=", "TargetMode=\"External\" Target=");
+    let missing = source_rels.replace("../theme/theme1.xml", "../theme/missing.xml");
+    let malformed = source_rels.replace("Target=", "Incorrect=");
+    let independent = source_rels.replace("../theme/theme1.xml", "../theme/independent.xml");
+    let theme = entry_bytes(WAVE_32_ACCESSIBILITY, WAVE_32_THEME);
+    for notes_rels in [
+        None,
+        Some(external),
+        Some(missing),
+        Some(malformed),
+        Some(independent),
+    ] {
+        let source = wave_32_with_parts(&[
+            (NOTES_MASTER_RELS, notes_rels.as_deref().map(str::as_bytes)),
+            ("ppt/theme/independent.xml", Some(&theme)),
+        ]);
+        let saved = save(&load(&source).unwrap()).unwrap();
+        let original_names = zip_entries(&source);
+        assert_eq!(zip_entries(&saved).difference(&original_names).count(), 1);
+        if let Some(rels) = notes_rels {
+            assert_eq!(entry_bytes(&saved, NOTES_MASTER_RELS), rels.as_bytes());
+        } else {
+            assert!(!zip_entries(&saved).contains(NOTES_MASTER_RELS));
+        }
+    }
+}
+
 #[test]
 fn load_extracts_text_box_and_passthrough() {
     let original = build_minimal_pptx();
@@ -362,6 +913,7 @@ fn loss_ledger_records_passthrough_warning() {
 fn deck_round_trip_serialization() {
     let mut deck = Deck::new();
     deck.slides.push(slides_core::Slide {
+        background: None,
         id: "slide-1".to_string(),
         notes: "note".to_string(),
         shapes: vec![Shape::TextBox(TextBox {
@@ -482,7 +1034,7 @@ fn notes_slide1_xml() -> String {
         <p:nvSpPr>
           <p:cNvPr id="3" name="Notes Placeholder 2"/>
           <p:cNvSpPr/>
-          <p:nvPr/>
+          <p:nvPr><p:ph type="body" idx="1"/></p:nvPr>
         </p:nvSpPr>
         <p:spPr/>
         <p:txBody>
@@ -502,6 +1054,10 @@ fn notes_slide1_xml() -> String {
           </a:p>
         </p:txBody>
       </p:sp>
+      <p:sp><p:nvSpPr><p:cNvPr id="4" name="Footer"/>
+        <p:cNvSpPr/><p:nvPr><p:ph type="ftr" idx="2"/></p:nvPr></p:nvSpPr>
+        <p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Unrelated footer</a:t></a:r></a:p></p:txBody>
+      </p:sp>
     </p:spTree>
   </p:cSld>
 </p:notes>"#
@@ -515,6 +1071,143 @@ fn load_extracts_notes() {
 
     assert_eq!(session.deck().slides.len(), 1);
     assert_eq!(session.deck().slides[0].notes, "First note\nSecond note");
+}
+
+#[test]
+fn rich_notes_round_trip_in_native_notes_without_rewriting_the_slide() {
+    let source = build_pptx_with_notes();
+    let mut session = load(&source).unwrap();
+    let slide_id = session.deck().slides[0].id.clone();
+    let notes_path = "ppt/notesSlides/notesSlide1.xml";
+    let blank_save = save(&session).unwrap();
+    assert_eq!(
+        entry_bytes(&blank_save, notes_path),
+        entry_bytes(&source, notes_path)
+    );
+
+    let mut styled = Run::new("Wave 27 <marker> & notes").bold();
+    styled.italic = true;
+    styled.underline = true;
+    styled.strikethrough = true;
+    let paragraphs = vec![
+        Paragraph {
+            runs: vec![Run::new("First note")],
+            ..Default::default()
+        },
+        Paragraph {
+            runs: vec![styled],
+            list_style: ListStyle::Unordered,
+            ..Default::default()
+        },
+    ];
+    session
+        .execute(Box::new(slides_core::SetRichNotes::new(
+            &slide_id,
+            Some(paragraphs.clone()),
+        )))
+        .unwrap();
+    let saved = save(&session).unwrap();
+
+    let notes = String::from_utf8(entry_bytes(&saved, notes_path)).unwrap();
+    assert!(notes.contains("<a:rPr b=\"1\" i=\"1\" u=\"sng\" strike=\"sngStrike\"/>"));
+    assert!(notes.contains("Wave 27 &lt;marker&gt; &amp; notes"));
+    let source_notes = notes_slide1_xml();
+    let footer = source_notes.split_once("name=\"Footer\"").unwrap().1;
+    assert!(notes.ends_with(footer));
+    for part in [
+        "ppt/slides/slide1.xml",
+        "ppt/slides/_rels/slide1.xml.rels",
+        "ppt/presentation.xml",
+        "ppt/theme/theme1.xml",
+    ] {
+        assert_eq!(
+            entry_bytes(&saved, part),
+            entry_bytes(&source, part),
+            "{part}"
+        );
+    }
+    let reloaded = load(&saved).unwrap();
+    let slide = &reloaded.deck().slides[0];
+    assert_eq!(slide.rich_notes.as_ref(), Some(&paragraphs));
+    assert_eq!(
+        slide.speaker_notes_text(),
+        "First note\nWave 27 <marker> & notes"
+    );
+
+    session.commit_save(saved).unwrap();
+    session
+        .execute(Box::new(slides_core::SetRichNotes::new(&slide_id, None)))
+        .unwrap();
+    let plain = load(&save(&session).unwrap()).unwrap();
+    assert!(plain.deck().slides[0].rich_notes.is_none());
+    assert_eq!(
+        plain.deck().slides[0].notes,
+        "First note\nWave 27 <marker> & notes"
+    );
+    assert!(session.undo());
+    assert_eq!(
+        session.deck().slides[0].rich_notes.as_ref(),
+        Some(&paragraphs)
+    );
+}
+
+#[test]
+fn newly_inserted_slide_notes_get_native_parts_and_reopen_in_rich_mode() {
+    let blank = crate::create_blank_pptx();
+    let mut session = load(&blank).unwrap();
+    let slide = Slide {
+        id: "new-slide-with-notes".into(),
+        ..Default::default()
+    };
+    session
+        .execute(Box::new(InsertSlide::new(1, slide)))
+        .unwrap();
+    let notes = vec![Paragraph {
+        runs: vec![Run::new("New slide marker")],
+        ..Default::default()
+    }];
+    session
+        .execute(Box::new(slides_core::SetRichNotes::new(
+            "new-slide-with-notes",
+            Some(notes.clone()),
+        )))
+        .unwrap();
+    let saved = save(&session).unwrap();
+
+    let master_path = "ppt/notesMasters/notesMaster1.xml";
+    let mut archive = crate::load::open_and_validate(&saved).unwrap();
+    let read =
+        |archive: &mut _, path: &str| crate::load::read_entry_to_string(archive, path).unwrap();
+    assert!(read(&mut archive, master_path).contains("<p:notesMaster "));
+    let master_rels = read(&mut archive, "ppt/notesMasters/_rels/notesMaster1.xml.rels");
+    assert!(master_rels.contains("../theme/theme2.xml"));
+    assert_eq!(
+        read(&mut archive, "ppt/theme/theme2.xml"),
+        read(&mut archive, "ppt/theme/theme1.xml")
+    );
+    assert!(read(&mut archive, "ppt/presentation.xml").contains("<p:notesMasterId "));
+    let slide_rels = read(&mut archive, "ppt/slides/_rels/slide2.xml.rels");
+    assert!(slide_rels.contains("../notesSlides/notesSlide1.xml"));
+    assert!(slide_rels.contains("../slideLayouts/slideLayout1.xml"));
+    let notes_rels = read(&mut archive, "ppt/notesSlides/_rels/notesSlide1.xml.rels");
+    assert!(notes_rels.contains("../notesMasters/notesMaster1.xml"));
+    assert!(notes_rels.contains("../slides/slide2.xml"));
+    let content_types = read(&mut archive, "[Content_Types].xml");
+    assert!(content_types.contains("presentationml.notesSlide+xml"));
+    assert!(content_types.contains("presentationml.notesMaster+xml"));
+    assert!(content_types.contains("/ppt/theme/theme2.xml"));
+    assert!(read(&mut archive, "ppt/notesSlides/notesSlide1.xml")
+        .contains("<a:t xml:space=\"preserve\">New slide marker</a:t>"));
+
+    let reloaded = load(&saved).unwrap();
+    assert!(reloaded.deck().slides[0].rich_notes.is_none());
+    assert_eq!(reloaded.deck().slides[1].rich_notes.as_ref(), Some(&notes));
+    assert_eq!(reloaded.deck().slides[1].notes, "New slide marker");
+    session.commit_save(saved).unwrap();
+    assert!(session.undo());
+    let reloaded = load(&save(&session).unwrap()).unwrap();
+    assert_eq!(reloaded.deck().slides[1].speaker_notes_text(), "");
+    assert!(reloaded.deck().slides[1].rich_notes.is_none());
 }
 
 #[test]
@@ -677,6 +1370,274 @@ fn inserted_slide_saves_reopens_in_order_and_remains_editable() {
         panic!("post-save text box should reopen as editable text");
     };
     assert_eq!(text_box.paragraphs[0].runs[0].text, "Persists after commit");
+}
+
+#[test]
+fn slide_duplication_preserves_native_parts_and_isolates_edits() {
+    let mut seed = load(&build_minimal_pptx()).unwrap();
+    let source_id = seed.deck().slides[0].id.clone();
+    let image_index = seed.deck().slides[0].shapes.len();
+    let png = real_png(4, 4);
+    seed.execute(Box::new(InsertImage::new(
+        &source_id,
+        crate::media_key(&png),
+        MediaEntry {
+            mime: "image/png".into(),
+            bytes: png,
+            width: 4,
+            height: 4,
+        },
+        Transform::default(),
+        None,
+    )))
+    .unwrap();
+    let chart_index = image_index + 1;
+    let chart = slides_core::ChartShape::new(
+        Transform::default(),
+        slides_core::ChartType::Column,
+        slides_core::ChartData::Category {
+            categories: vec!["January".into()],
+            series: vec![slides_core::CategorySeries {
+                name: "Sales".into(),
+                values: vec![10.0],
+            }],
+        },
+        Some("Source chart".into()),
+    )
+    .unwrap();
+    seed.execute(Box::new(AddShape::new(&source_id, Shape::Chart(chart))))
+        .unwrap();
+    let animation = Some(Animation::new(vec![BuildStep::new(
+        chart_index,
+        BuildEffect::Fade,
+        300,
+    )]));
+    seed.execute(Box::new(slides_core::SetSlideAnimation::new(
+        &source_id,
+        animation.clone(),
+    )))
+    .unwrap();
+    let notes = Some(vec![Paragraph {
+        runs: vec![Run::new("Source notes").bold()],
+        ..Default::default()
+    }]);
+    seed.execute(Box::new(slides_core::SetRichNotes::new(
+        &source_id,
+        notes.clone(),
+    )))
+    .unwrap();
+    let native = save(&seed).unwrap();
+    let mut session = load(&native).unwrap();
+
+    assert!(session.duplicate_slide("missing").is_err());
+    assert_eq!(session.undo_len(), 0);
+    let copy_id = session.duplicate_slide(&source_id).unwrap();
+    let copy_path = session.slide_paths[&copy_id].clone();
+    let copy = session.deck().slides[1].clone();
+    assert_eq!(copy.id, copy_id);
+    assert_eq!(copy.animation, animation);
+    for (original, copied) in session.deck().slides[0].shapes.iter().zip(&copy.shapes) {
+        assert_ne!(original.id(), copied.id());
+    }
+
+    assert_eq!(session.undo_len(), 1);
+    assert!(session.undo());
+    assert_eq!(session.deck().slides.len(), 1);
+    let saved_while_undone = save(&session).unwrap();
+    assert!(!zip_entries(&saved_while_undone).contains(&copy_path));
+    session.commit_save(saved_while_undone).unwrap();
+    assert!(session.redo());
+    assert_eq!(session.deck().slides[1], copy);
+
+    let saved = save(&session).unwrap();
+    assert_eq!(
+        entry_bytes(&saved, &copy_path),
+        entry_bytes(&native, &source_id)
+    );
+    let reopened = load(&saved).unwrap();
+    let native_target = |part: &str, kind: &str| {
+        let rels_path = crate::load::rels_path_for(part);
+        let xml = String::from_utf8(entry_bytes(&saved, &rels_path)).unwrap();
+        let rels = crate::package::parse_rels(&xml).unwrap();
+        let base = part.rsplit_once('/').unwrap().0;
+        rels.iter()
+            .find(|rel| rel.rel_type.ends_with(kind))
+            .and_then(|rel| rel.resolve(base))
+            .unwrap()
+    };
+    assert_eq!(
+        native_target(&copy_path, "/slideLayout"),
+        native_target(&source_id, "/slideLayout"),
+    );
+    assert_eq!(
+        native_target(&copy_path, "/image"),
+        native_target(&source_id, "/image"),
+    );
+    let copy_notes = native_target(&copy_path, "/notesSlide");
+    let source_notes = native_target(&source_id, "/notesSlide");
+    assert_ne!(copy_notes, source_notes);
+    assert_eq!(native_target(&copy_notes, "/slide"), copy_path);
+    assert_eq!(native_target(&source_notes, "/slide"), source_id);
+    let copy_chart = native_target(&copy_path, "/chart");
+    let source_chart = native_target(&source_id, "/chart");
+    assert_ne!(copy_chart, source_chart);
+    assert_eq!(
+        entry_bytes(&saved, &copy_chart),
+        entry_bytes(&saved, &source_chart)
+    );
+    assert_eq!(reopened.deck().slides[1].rich_notes, notes);
+    assert_eq!(reopened.deck().slides[1].animation, animation);
+    assert_eq!(reopened.deck().slides[1].shapes, copy.shapes);
+    session.commit_save(saved).unwrap();
+
+    // Saving a persisted duplicate's undo and then redoing must bring back
+    // its original parts before a later edit to that slide.
+    assert!(session.undo());
+    session.commit_save(save(&session).unwrap()).unwrap();
+    assert!(session.redo());
+    session
+        .execute(Box::new(EditText::new(
+            &copy_id,
+            0,
+            0,
+            vec![Run::new("Copy text")],
+        )))
+        .unwrap();
+    session
+        .execute(Box::new(slides_core::SetChartTitle::new(
+            &copy_id,
+            chart_index,
+            Some("Copy chart".into()),
+        )))
+        .unwrap();
+    session
+        .execute(Box::new(slides_core::SetRichNotes::new(
+            &copy_id,
+            Some(vec![Paragraph {
+                runs: vec![Run::new("Copy notes").italic()],
+                ..Default::default()
+            }]),
+        )))
+        .unwrap();
+    let edited = save(&session).unwrap();
+    assert_eq!(
+        entry_bytes(&edited, &source_id),
+        entry_bytes(&native, &source_id)
+    );
+    let edited = load(&edited).unwrap();
+    let source = &edited.deck().slides[0];
+    let edited_copy = &edited.deck().slides[1];
+    assert_eq!(source.speaker_notes_text(), "Source notes");
+    assert_eq!(edited_copy.speaker_notes_text(), "Copy notes");
+    for (slide, title) in [(source, "Source chart"), (edited_copy, "Copy chart")] {
+        let Shape::Chart(chart) = &slide.shapes[chart_index] else {
+            panic!("chart should remain editable")
+        };
+        assert_eq!(chart.title.as_deref(), Some(title));
+    }
+    let Shape::TextBox(text) = &edited_copy.shapes[0] else {
+        panic!("copy text should remain editable");
+    };
+    assert_eq!(text.paragraphs[0].runs[0].text, "Copy text");
+}
+
+#[test]
+fn slide_duplication_snapshots_unsaved_changes_even_when_the_source_is_deleted() {
+    let mut session = load(&build_minimal_pptx()).unwrap();
+    let source_id = session.deck().slides[0].id.clone();
+    session
+        .execute(Box::new(EditText::new(
+            &source_id,
+            0,
+            0,
+            vec![Run::new("Pending source edit")],
+        )))
+        .unwrap();
+    let copy_id = session.duplicate_slide(&source_id).unwrap();
+    session
+        .execute(Box::new(slides_core::DeleteSlide::new(&source_id)))
+        .unwrap();
+    let saved = load(&save(&session).unwrap()).unwrap();
+    assert_eq!(saved.deck().slides.len(), 1);
+    let copy = &saved.deck().slides[0];
+    assert_ne!(copy.id, source_id);
+    assert_eq!(copy.shapes[0].id(), session.deck().slides[0].shapes[0].id());
+    let Shape::TextBox(text) = &copy.shapes[0] else {
+        panic!("copy text should remain editable");
+    };
+    assert_eq!(text.paragraphs[0].runs[0].text, "Pending source edit");
+    assert!(session.deck().slide(&copy_id).is_some());
+}
+
+#[test]
+fn slide_duplication_preserves_opaque_shapes_without_nonvisual_ids() {
+    let opaque = r#"<p:contentPart r:id="rId9"><p:extLst/></p:contentPart>"#;
+    let slide_xml = slide1_xml().replace("</p:spTree>", &format!("{opaque}</p:spTree>"));
+    let rels = base_slide1_rels_xml().replace(
+        "</Relationships>",
+        &format!(
+            r#"<Relationship Id="rId9" Type="{R_NS}/customXml" Target="../opaque.bin"/></Relationships>"#
+        ),
+    );
+    let mut session = load(&build_pptx(
+        &slide_xml,
+        Some(&rels),
+        &[("ppt/opaque.bin", b"Opaque slide resource")],
+    ))
+    .unwrap();
+    let source = session.deck().slides[0].id.clone();
+    let copy_id = session.duplicate_slide(&source).unwrap();
+    let copy_path = session.slide_paths[&copy_id].clone();
+    let copy_shape = session.deck().slides[1].shapes[2].id().to_string();
+    let saved = save(&session).unwrap();
+    assert_eq!(entry_bytes(&saved, &copy_path), slide_xml.as_bytes());
+    session
+        .execute(Box::new(EditText::new(
+            &copy_id,
+            0,
+            0,
+            vec![Run::new("Updated before the first save")],
+        )))
+        .unwrap();
+    let saved = save(&session).unwrap();
+    let archived_copy = String::from_utf8(entry_bytes(&saved, &copy_path)).unwrap();
+    assert!(archived_copy.contains(opaque));
+    let copy_rels = crate::load::rels_path_for(&copy_path);
+    let rels = String::from_utf8(entry_bytes(&saved, &copy_rels)).unwrap();
+    assert!(rels.contains(r#"Id="rId9""#) && rels.contains(r#"Target="../opaque.bin""#));
+    assert_eq!(
+        entry_bytes(&saved, "ppt/opaque.bin"),
+        b"Opaque slide resource"
+    );
+    let saved = load(&saved).unwrap();
+    assert_eq!(saved.deck().slides[1].shapes[2].id(), copy_shape);
+}
+
+#[test]
+fn slide_duplication_saves_when_all_remaining_slides_were_created_locally() {
+    let mut session = load(&build_minimal_pptx()).unwrap();
+    let original = session.deck().slides[0].id.clone();
+    let draft = "unsaved-draft";
+    session
+        .execute(Box::new(InsertSlide::new(
+            1,
+            Slide {
+                id: draft.into(),
+                ..Default::default()
+            },
+        )))
+        .unwrap();
+    session.duplicate_slide(draft).unwrap();
+    session
+        .execute(Box::new(slides_core::DeleteSlide::new(original)))
+        .unwrap();
+    let saved = load(&save(&session).unwrap()).unwrap();
+    assert_eq!(saved.deck().slides.len(), 2);
+    assert!(saved
+        .deck()
+        .slides
+        .iter()
+        .all(|slide| slide.shapes.is_empty()));
 }
 
 #[test]
@@ -1292,6 +2253,54 @@ fn load_reads_image_alt_text_from_descr() {
 }
 
 #[test]
+fn image_alt_text_round_trip_and_clear_preserves_picture_properties() {
+    let png = real_png(4, 4);
+    let body = pic_xml_with_descr(3, "Picture 1", "rId3", "Old")
+        .replace("name=\"Picture 1\"", "name=\"Picture 1\" title=\"Keep me\"")
+        .replace(
+            "<a:blip r:embed=\"rId3\"/>",
+            "<a:blip r:embed=\"rId3\"><a:alphaModFix amt=\"50000\"/></a:blip>",
+        )
+        .replace(
+            "</p:spPr>",
+            "<a:effectLst><a:blur rad=\"1000\"/></a:effectLst></p:spPr>",
+        );
+    let original = build_pptx(
+        &slide_wrapper(&body),
+        Some(&image_slide_rels_xml()),
+        &[("ppt/media/image1.png", png.as_slice())],
+    );
+    let mut session = load(&original).unwrap();
+    let Shape::Image(image) = &mut session.deck_mut().slides[0].shapes[0] else {
+        panic!("image")
+    };
+    image.alt_text = Some("A & <B> \"quoted\"\nnext".into());
+    let slide_id = session.deck().slides[0].id.clone();
+    session.mark_slide_dirty(&slide_id);
+    let saved = save(&session).unwrap();
+    let xml = String::from_utf8(entry_bytes(&saved, "ppt/slides/slide1.xml")).unwrap();
+    assert!(xml.contains("title=\"Keep me\""));
+    assert!(xml.contains("<a:alphaModFix amt=\"50000\"/>"));
+    assert!(xml.contains("<a:blur rad=\"1000\"/>"));
+    let mut reopened = load(&saved).unwrap();
+    let Shape::Image(image) = &mut reopened.deck_mut().slides[0].shapes[0] else {
+        panic!("image")
+    };
+    assert_eq!(image.alt_text.as_deref(), Some("A & <B> \"quoted\"\nnext"));
+    image.alt_text = None;
+    reopened.mark_slide_dirty(&slide_id);
+    let cleared = save(&reopened).unwrap();
+    let xml = String::from_utf8(entry_bytes(&cleared, "ppt/slides/slide1.xml")).unwrap();
+    assert!(xml.contains("title=\"Keep me\""));
+    assert!(!xml.contains("descr="));
+    let again = load(&cleared).unwrap();
+    let Shape::Image(image) = &again.deck().slides[0].shapes[0] else {
+        panic!("image")
+    };
+    assert_eq!(image.alt_text, None);
+}
+
+#[test]
 fn load_image_without_descr_has_no_alt_text() {
     let original = build_pptx_with_image();
     let session = load(&original).expect("load should succeed");
@@ -1528,6 +2537,41 @@ fn round_trip_change_geometric_style() {
 }
 
 #[test]
+fn new_image_description_round_trips_through_generated_picture() {
+    let mut session = load(&crate::create_blank_pptx()).expect("load blank deck");
+    let slide_id = session.deck().slides[0].id.clone();
+    let shape_index = session.deck().slides[0].shapes.len();
+    session
+        .execute(Box::new(InsertImage::new(
+            slide_id.clone(),
+            "new-image",
+            MediaEntry {
+                mime: "image/png".into(),
+                bytes: real_png(3, 5),
+                width: 3,
+                height: 5,
+            },
+            Transform::default(),
+            None,
+        )))
+        .expect("insert image");
+    let description = "A & <diagram> \"quoted\"\nsecond line";
+    session
+        .execute(Box::new(SetImageAltText::new(
+            slide_id,
+            shape_index,
+            Some(description.into()),
+        )))
+        .expect("set description");
+    let saved = save(&session).expect("save");
+    let reopened = load(&saved).expect("reload");
+    let Shape::Image(image) = &reopened.deck().slides[0].shapes[shape_index] else {
+        panic!("expected image")
+    };
+    assert_eq!(image.alt_text.as_deref(), Some(description));
+}
+
+#[test]
 fn insert_image_then_save_round_trips() {
     let blank = crate::create_blank_pptx();
     let mut session = load(&blank).expect("load blank");
@@ -1594,7 +2638,7 @@ fn insert_geometric_then_save_round_trips() {
     let geo = GeometricShape {
         id: String::new(),
         transform: Transform {
-            frame: Rect::new(100_000.0, 100_000.0, 914_400.0, 914_400.0),
+            frame: Rect::new(100_000.6, 100_000.1, 914_400.4, 914_400.0),
             rotation: 0.0,
         },
         geometry: Geometry::Ellipse,
@@ -1622,7 +2666,10 @@ fn insert_geometric_then_save_round_trips() {
         })
         .expect("inserted geometric should reload");
     assert_eq!(g.geometry, Geometry::Ellipse);
-    assert_eq!(g.transform.frame.width, 914_400.0);
+    assert_eq!(
+        g.transform.frame,
+        Rect::new(100_001.0, 100_000.0, 914_400.0, 914_400.0)
+    );
 }
 
 #[test]
@@ -1841,6 +2888,7 @@ fn save_no_edit_keeps_byte_identical() {
         None,
     );
     let slide = Slide {
+        background: None,
         id: "ppt/slides/slide1.xml".to_string(),
         notes: String::new(),
         shapes: vec![passthrough_shape()],
@@ -1877,6 +2925,7 @@ fn save_edits_transition_preserves_other_parts() {
         None,
     );
     let slide = Slide {
+        background: None,
         id: "ppt/slides/slide1.xml".to_string(),
         notes: String::new(),
         shapes: vec![passthrough_shape()],
@@ -1933,6 +2982,7 @@ fn save_edits_transition_preserves_other_parts() {
 fn save_edits_animation_patches_timing() {
     let slide_xml = slide_with_transition_and_timing(None, None);
     let slide = Slide {
+        background: None,
         id: "ppt/slides/slide1.xml".to_string(),
         notes: String::new(),
         shapes: vec![passthrough_shape()],
@@ -1973,6 +3023,7 @@ fn clear_transition_then_save() {
         None,
     );
     let slide = Slide {
+        background: None,
         id: "ppt/slides/slide1.xml".to_string(),
         notes: String::new(),
         shapes: vec![passthrough_shape()],
@@ -2003,6 +3054,7 @@ fn save_morph_transition_round_trips() {
         None,
     );
     let slide = Slide {
+        background: None,
         id: "ppt/slides/slide1.xml".to_string(),
         notes: String::new(),
         shapes: vec![passthrough_shape()],
@@ -2037,6 +3089,7 @@ fn save_morph_preserves_other_parts() {
     let original_transition = r#"<p:transition spd="500"><p:fade/></p:transition>"#;
     let slide_xml = slide_with_transition_and_timing(Some(original_transition), None);
     let slide = Slide {
+        background: None,
         id: "ppt/slides/slide1.xml".to_string(),
         notes: String::new(),
         shapes: vec![passthrough_shape()],

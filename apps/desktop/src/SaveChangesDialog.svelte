@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte'
 
-  let { name, action, onChoose }: {
+  let { name, action, conflict = false, onChoose }: {
     name: string
-    action: string
+    action?: string
+    conflict?: boolean
     onChoose: (choice: 'save' | 'discard' | 'cancel') => void
   } = $props()
   let dialog: HTMLDialogElement
@@ -17,14 +18,22 @@
 
 <dialog bind:this={dialog} aria-labelledby="save-changes-title" aria-describedby="save-changes-detail"
   oncancel={(event) => { event.preventDefault(); onChoose('cancel') }}>
-  <span class="eyebrow">Unsaved changes</span>
-  <h2 id="save-changes-title">Save “{name}”?</h2>
-  <p id="save-changes-detail">Save your changes before {action}. Discarding removes changes since your last save.</p>
+  {#if conflict}
+    <span class="eyebrow">Save conflict</span>
+    <h2 id="save-changes-title">“{name}” changed on disk</h2>
+    <p id="save-changes-detail">The original file changed, moved, or became unavailable. Save your edits in a separate copy to keep both versions, or cancel to continue editing.</p>
+  {:else}
+    <span class="eyebrow">Unsaved changes</span>
+    <h2 id="save-changes-title">Save “{name}”?</h2>
+    <p id="save-changes-detail">Save your changes before {action}. Discarding removes changes since your last save.</p>
+  {/if}
   <div class="actions">
-    <button class="discard" type="button" onclick={() => onChoose('discard')}>Discard changes</button>
+    {#if !conflict}
+      <button class="discard" type="button" onclick={() => onChoose('discard')}>Discard changes</button>
+    {/if}
     <span></span>
     <button type="button" onclick={() => onChoose('cancel')}>Cancel</button>
-    <button class="primary" type="button" onclick={() => onChoose('save')}>Save</button>
+    <button class="primary" type="button" onclick={() => onChoose('save')}>{conflict ? 'Save a Copy…' : 'Save'}</button>
   </div>
 </dialog>
 
