@@ -6,6 +6,11 @@
 
 use slides_core::{Geometry, Rect};
 
+/// DrawingML stores unqualified coordinates and lengths as integer EMUs.
+pub(crate) fn emu(value: f64) -> i64 {
+    value.round() as i64
+}
+
 /// The OOXML preset geometry names recognized by 900Slides.
 const RECT: &str = "rect";
 const ROUND_RECT: &str = "roundRect";

@@ -4,14 +4,14 @@ const EMU_PER_CSS_PIXEL = 9_525
 const CANVAS_GUTTER_PX = 48
 
 /** Fits a slide into the usable canvas viewport without enlarging it. */
-export function fitCanvasScale(viewportWidth, viewportHeight, widthEmu, heightEmu) {
+export function fitCanvasScale(viewportWidth, viewportHeight, widthEmu, heightEmu, gutter = CANVAS_GUTTER_PX) {
   if (
     !Number.isFinite(viewportWidth) ||
     !Number.isFinite(viewportHeight) ||
     !Number.isFinite(widthEmu) ||
     !Number.isFinite(heightEmu) ||
-    viewportWidth <= CANVAS_GUTTER_PX ||
-    viewportHeight <= CANVAS_GUTTER_PX ||
+    viewportWidth <= gutter ||
+    viewportHeight <= gutter ||
     widthEmu <= 0 ||
     heightEmu <= 0
   ) {
@@ -21,8 +21,8 @@ export function fitCanvasScale(viewportWidth, viewportHeight, widthEmu, heightEm
   const slideHeight = heightEmu / EMU_PER_CSS_PIXEL
   return Math.min(
     1,
-    (viewportWidth - CANVAS_GUTTER_PX) / slideWidth,
-    (viewportHeight - CANVAS_GUTTER_PX) / slideHeight,
+    (viewportWidth - gutter) / slideWidth,
+    (viewportHeight - gutter) / slideHeight,
   )
 }
 

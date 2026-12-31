@@ -10,12 +10,13 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::document::DocumentStatus;
+use crate::document::{has_extension, same_file, DiskBaseline, DocumentStatus};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State};
 
 /// Default PPTX 16:9 slide dimensions, in EMU.
@@ -80,6 +81,8 @@ pub struct MediaIdentity {
 pub struct RecoveryTracker {
     /// Directory where recovery snapshots are written.
     pub dir: PathBuf,
+    /// Filename of the source snapshot for the active restored session.
+    restored_snapshot: Option<RestoredSnapshot>,
     /// Token of the most recently scheduled recovery write.
     pub pending_token: u64,
     /// Deck id for the pending recovery write.
@@ -94,6 +97,17 @@ pub struct RecoveryTracker {
 struct RecoveryWork {
     token: u64,
     deck_id: String,
+}
+
+struct RestoredSnapshot {
+    id: String,
+    digest: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecoveryImportSource {
+    snapshot_digest: [u8; 32],
+    path: String,
 }
 
 impl RecoveryTracker {
@@ -173,6 +187,7 @@ impl AppState {
             close_confirmed: AtomicBool::new(false),
             recovery: Mutex::new(RecoveryTracker {
                 dir: recovery_dir,
+                restored_snapshot: None,
                 pending_token: 0,
                 pending_deck_id: None,
                 deadline: None,
@@ -513,6 +528,9 @@ pub struct SlideSnapshot {
     pub notes: String,
     /// Shapes on this slide.
     pub shapes: Vec<ShapeSnapshot>,
+    /// Resolved native slide background, when supplied by the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<ColorDto>,
     /// Slide-to-slide transition played when advancing to this slide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<TransitionDto>,
@@ -809,6 +827,8 @@ pub struct ImageShapeSnapshot {
     pub transform: TransformDto,
     /// Key of this image's bytes in the deck media store.
     pub media_ref: String,
+    /// Accessible image description.
+    pub alt_text: Option<String>,
     /// Optional crop applied to the image.
     pub crop: Option<CropDto>,
 }
@@ -879,6 +899,9 @@ pub struct TableCellDto {
     /// Plain-text content of the cell.
     #[serde(default)]
     pub text: String,
+    /// Styled paragraphs for the editor and presentation windows, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_text: Option<Vec<ParagraphDto>>,
     /// Cell fill, or `None` to inherit the table default.
     #[serde(default)]
     pub fill: Option<FillDto>,
@@ -1277,6 +1300,24 @@ pub enum HeadingLevelDto {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParagraphStyleDto {
+    /// Horizontal paragraph alignment, defaulting to left for old snapshots.
+    #[serde(default)]
+    pub alignment: slides_core::ParagraphAlignment,
+    /// Line distance with its original unit, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_spacing: Option<slides_core::ParagraphSpacing>,
+    /// Additional space before this paragraph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_before: Option<slides_core::ParagraphSpacing>,
+    /// Additional space after this paragraph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_after: Option<slides_core::ParagraphSpacing>,
+    /// Default tab interval in EMU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_tab_size: Option<u32>,
+    /// Explicit tab stops, including an empty list that clears inherited stops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_stops: Option<Vec<slides_core::TabStop>>,
     /// Heading level, if this paragraph is a heading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heading: Option<HeadingLevelDto>,
@@ -1467,16 +1508,16 @@ pub fn new_deck(
         let command = Box::new(slides_core::SetTemplate::new(name));
         session.execute(command).map_err(|e| e.to_string())?;
     }
-    let snapshot = state.snapshot(session.deck());
     replace_session(
         &state,
         session,
-        None,
-        is_dirty,
+        DocumentStatus {
+            is_dirty,
+            ..DocumentStatus::default()
+        },
         discard_changes.unwrap_or(false),
-    )?;
-    *state.presenter_index.lock().map_err(|e| e.to_string())? = 0;
-    Ok(snapshot)
+        None,
+    )
 }
 
 /// Lists the six built-in templates with display names and theme previews for
@@ -1554,31 +1595,75 @@ pub fn set_slide_rehearsed_duration(
     Ok(snapshot)
 }
 
-/// Opens a PPTX file from the given path and returns its deck snapshot.
+/// Opens a PPTX or imports an ODP into a new native editing session.
 #[tauri::command]
 pub fn open_deck(
     path: String,
     discard_changes: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<DeckSnapshot, String> {
-    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-    let session = slides_pptx::load(&bytes).map_err(|e| e.to_string())?;
-    let mut snapshot = state.snapshot(session.deck());
-    snapshot.warnings = session
-        .loss_ledger()
-        .warnings()
-        .iter()
-        .map(warning_to_dto)
-        .collect();
-    replace_session(
-        &state,
-        session,
-        Some(path),
-        false,
-        discard_changes.unwrap_or(false),
-    )?;
-    *state.presenter_index.lock().map_err(|e| e.to_string())? = 0;
-    Ok(snapshot)
+    open_presentation(path, discard_changes.unwrap_or(false), &state)
+}
+
+fn open_presentation(
+    path: String,
+    discard_changes: bool,
+    state: &AppState,
+) -> Result<DeckSnapshot, String> {
+    let file = Path::new(&path);
+    let (session, status) = if has_extension(file, "pptx") {
+        let (bytes, baseline) = DiskBaseline::read(file).map_err(|e| e.to_string())?;
+        (
+            slides_pptx::load(&bytes).map_err(|e| e.to_string())?,
+            DocumentStatus {
+                path: Some(path),
+                disk_baseline: Some(Arc::new(baseline)),
+                ..DocumentStatus::default()
+            },
+        )
+    } else if has_extension(file, "odp") {
+        // Protect the file actually imported even if the link is later retargeted.
+        let path = if file.ancestors().any(Path::is_symlink) {
+            file.canonicalize()
+                .map_err(|e| e.to_string())?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "The ODP link target has an unsupported file name")?
+        } else {
+            path
+        };
+        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        let (mut deck, warnings) =
+            slides_odp::load_with_warnings(&bytes).map_err(|e| e.to_string())?;
+        if deck.slides.is_empty() {
+            return Err("The ODP presentation contains no slides".into());
+        }
+        let mut ledger = slides_pptx::LossLedger::new();
+        for warning in warnings {
+            ledger.add(slides_pptx::LossWarning::new(
+                warning.slide_id.unwrap_or_default(),
+                warning.message,
+            ));
+        }
+        for slide in &mut deck.slides {
+            // The converter reports these opaque objects in its loss ledger.
+            // Their foreign XML cannot be written into native slide parts.
+            slide
+                .shapes
+                .retain(|shape| !matches!(shape, slides_core::Shape::Passthrough(_)));
+        }
+        (
+            slides_pptx::Session::from_converted_deck(deck, ledger).map_err(|e| e.to_string())?,
+            DocumentStatus {
+                import_source: Some(path),
+                is_dirty: true,
+                ..DocumentStatus::default()
+            },
+        )
+    } else {
+        return Err("Choose a PowerPoint (.pptx) or OpenDocument (.odp) presentation".into());
+    };
+    replace_session(state, session, status, discard_changes, None)
 }
 
 /// Saves the current deck to the given path.
@@ -1587,28 +1672,65 @@ pub fn save_deck(
     path: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DocumentStatus, String> {
+    save_current_deck(path, &state)
+}
+
+fn save_current_deck(path: Option<String>, state: &AppState) -> Result<DocumentStatus, String> {
     let mut guard = state.session.lock().map_err(|e| e.to_string())?;
     let session = guard.as_mut().ok_or("no deck is open")?;
     let mut document = state.document.lock().map_err(|e| e.to_string())?;
     let path = path
         .or_else(|| document.path.clone())
         .ok_or("Choose a file for the first save")?;
-    let bytes = slides_pptx::save(session).map_err(|e| e.to_string())?;
-    // Do not commit before the selected file is durable. A failed disk write
-    // must leave the session dirty so recovery and a retry still contain edits.
-    crate::document::atomic_save(Path::new(&path), &bytes)?;
-    session.commit_save(bytes).map_err(|e| e.to_string())?;
-    *document = DocumentStatus {
-        path: Some(path),
-        is_dirty: false,
+    let destination = Path::new(&path);
+    if !has_extension(destination, "pptx") {
+        return Err("Choose a PowerPoint (.pptx) file for saving".into());
+    }
+    let mut tracker = state.recovery.lock().map_err(|e| e.to_string())?;
+    let check_destination = |path: &Path| {
+        protect_import_source(&document, path)?;
+        if is_recovery_destination(&tracker.dir, path) {
+            return Err(
+                "Choose a different file for saving. This path is managed by recovery.".into(),
+            );
+        }
+        Ok(())
     };
+    check_destination(destination)?;
+    let bytes = slides_pptx::save(session).map_err(|e| e.to_string())?;
+    let saved = crate::document::save_pptx(
+        destination,
+        &bytes,
+        document.disk_baseline.as_deref(),
+        check_destination,
+    )?;
+    // The rename is visible even if directory sync or session commit fails.
+    // Keep that disk revision for retry, and retire edits only after both succeed.
+    document.path = Some(path);
+    document.disk_baseline = Some(saved.baseline);
+    saved.durability.map_err(|e| e.to_string())?;
+    session.commit_save(bytes).map_err(|e| e.to_string())?;
+    document.is_dirty = false;
     let status = document.clone();
     drop(document);
     let deck_id = session.deck().id.clone();
+    cancel_pending_recovery(state, &mut tracker);
+    retire_deck_snapshots(&tracker.dir, &deck_id);
+    if let Some(source) = &tracker.restored_snapshot {
+        // The presentation is durable. Retry transient cleanup errors on a
+        // later save without reporting the completed save as a failure.
+        match retire_restored_snapshot(&tracker.dir, source) {
+            Ok(()) => tracker.restored_snapshot = None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tracker.restored_snapshot = None;
+            }
+            Err(_) => {}
+        }
+    }
+    drop(tracker);
     // Record a content-addressed version snapshot (deduplicated by hash).
     // Errors here never block the PPTX save itself.
     let _ = crate::versions::save_snapshot(&state.version_dir, &deck_id, session.deck());
-    retire_recovery(&state, &deck_id);
     drop(guard);
     Ok(status)
 }
@@ -1626,38 +1748,76 @@ pub fn get_document_status(state: State<'_, AppState>) -> Result<DocumentStatus,
 fn replace_session(
     state: &AppState,
     session: slides_pptx::Session,
-    path: Option<String>,
-    is_dirty: bool,
+    status: DocumentStatus,
     discard_changes: bool,
-) -> Result<(), String> {
+    restored_snapshot: Option<RestoredSnapshot>,
+) -> Result<DeckSnapshot, String> {
     let mut guard = state.session.lock().map_err(|e| e.to_string())?;
     let mut document = state.document.lock().map_err(|e| e.to_string())?;
     document.check_replace(discard_changes)?;
+    let mut tracker = state.recovery.lock().map_err(|e| e.to_string())?;
+    let mut presenter_index = state.presenter_index.lock().map_err(|e| e.to_string())?;
     // Parsing succeeded and every required lock is held before replacing work.
-    cancel_pending_recovery(state);
+    cancel_pending_recovery(state, &mut tracker);
     if discard_changes {
         if let Some(previous) = guard.as_ref() {
-            retire_recovery(state, &previous.deck().id);
+            retire_deck_snapshots(&tracker.dir, &previous.deck().id);
         }
     }
+    let snapshot = session_snapshot(state, &session);
     *guard = Some(session);
-    *document = DocumentStatus { path, is_dirty };
-    Ok(())
+    *document = status;
+    tracker.restored_snapshot = restored_snapshot;
+    *presenter_index = 0;
+    Ok(snapshot)
+}
+
+fn session_snapshot(state: &AppState, session: &slides_pptx::Session) -> DeckSnapshot {
+    let mut snapshot = state.snapshot_with_media(session.deck());
+    snapshot.warnings = session
+        .loss_ledger()
+        .warnings()
+        .iter()
+        .map(warning_to_dto)
+        .collect();
+    snapshot
+}
+
+fn protect_import_source(status: &DocumentStatus, destination: &Path) -> Result<(), String> {
+    if status
+        .import_source
+        .as_deref()
+        .is_some_and(|source| same_file(Path::new(source), destination))
+    {
+        Err("Choose a different destination to preserve the original ODP presentation".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Persist a final recovery copy before close or another document transition.
 #[tauri::command]
 pub fn flush_recovery(state: State<'_, AppState>) -> Result<(), String> {
+    flush_current_recovery(&state)
+}
+
+fn flush_current_recovery(state: &AppState) -> Result<(), String> {
     let guard = state.session.lock().map_err(|e| e.to_string())?;
     let Some(session) = guard.as_ref() else {
         return Ok(());
     };
-    if !state.document.lock().map_err(|e| e.to_string())?.is_dirty {
+    let document = state.document.lock().map_err(|e| e.to_string())?;
+    if !document.is_dirty {
         return Ok(());
     }
     let bytes = slides_pptx::save(session).map_err(|e| e.to_string())?;
     let mut tracker = state.recovery.lock().map_err(|e| e.to_string())?;
-    write_recovery_snapshot(&tracker.dir, &session.deck().id, &bytes)?;
+    write_recovery_snapshot(
+        &tracker.dir,
+        &session.deck().id,
+        &bytes,
+        document.import_source.as_deref(),
+    )?;
     tracker.cancel(state.recovery_token.fetch_add(1, Ordering::SeqCst) + 1);
     Ok(())
 }
@@ -1677,7 +1837,10 @@ pub fn complete_close(
         .check_replace(discard_changes)?;
     if discard_changes {
         if let Some(session) = guard.as_ref() {
-            retire_recovery(&state, &session.deck().id);
+            if let Ok(mut tracker) = state.recovery.lock() {
+                cancel_pending_recovery(&state, &mut tracker);
+                retire_deck_snapshots(&tracker.dir, &session.deck().id);
+            }
         }
     }
     drop(guard);
@@ -1885,7 +2048,9 @@ impl slides_core::Command for SetChartDataAndType {
 #[tauri::command]
 pub fn get_snapshot(state: State<'_, AppState>) -> Option<DeckSnapshot> {
     let guard = state.session.lock().ok()?;
-    guard.as_ref().map(|s| state.snapshot_with_media(s.deck()))
+    guard
+        .as_ref()
+        .map(|session| session_snapshot(&state, session))
 }
 
 /// Edits a paragraph inside a text box and returns the updated deck snapshot.
@@ -2199,6 +2364,24 @@ pub fn new_slide(
     Ok(snapshot)
 }
 
+/// Duplicates a slide after its source as a single undoable edit.
+#[tauri::command]
+pub fn duplicate_slide(
+    slide_id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DeckSnapshot, String> {
+    let mut guard = state.session.lock().map_err(|e| e.to_string())?;
+    let session = guard.as_mut().ok_or("no deck is open")?;
+    session
+        .duplicate_slide(&slide_id)
+        .map_err(|e| e.to_string())?;
+    let snapshot = state.changed_snapshot(session.deck());
+    drop(guard);
+    schedule_recovery(&app, &state);
+    Ok(snapshot)
+}
+
 /// Moves a slide to its final zero-based position; the operation is undoable.
 #[tauri::command]
 pub fn move_slide(
@@ -2284,6 +2467,30 @@ pub fn update_shape_style(
     Ok(snapshot)
 }
 
+/// Updates an image description through the undo history.
+#[tauri::command]
+pub fn update_image_alt_text(
+    slide_id: String,
+    shape_index: usize,
+    alt_text: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DeckSnapshot, String> {
+    let mut guard = state.session.lock().map_err(|e| e.to_string())?;
+    let session = guard.as_mut().ok_or("no deck is open")?;
+    session
+        .execute(Box::new(slides_core::SetImageAltText::new(
+            slide_id,
+            shape_index,
+            alt_text,
+        )))
+        .map_err(|e| e.to_string())?;
+    let snapshot = state.changed_snapshot(session.deck());
+    drop(guard);
+    schedule_recovery(&app, &state);
+    Ok(snapshot)
+}
+
 /// Removes a shape from a slide and returns the updated deck snapshot.
 #[tauri::command]
 pub fn delete_shape(
@@ -2323,32 +2530,50 @@ pub fn add_table(
     Ok(snapshot)
 }
 
-/// Sets the text of a single cell in a table shape and returns the updated
-/// deck snapshot.
+/// Sets a table cell in one undo step. Styled paragraphs supply the text
+/// when present. Older callers can still send just the plain string.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn set_cell_text(
     slide_id: String,
     shape_index: usize,
     row: usize,
     col: usize,
     text: String,
+    rich_text: Option<Vec<ParagraphDto>>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<DeckSnapshot, String> {
     let mut guard = state.session.lock().map_err(|e| e.to_string())?;
     let session = guard.as_mut().ok_or("no deck is open")?;
-    let command = Box::new(slides_core::SetCellText::new(
-        slide_id,
-        shape_index,
-        row,
-        col,
-        text,
-    ));
-    session.execute(command).map_err(|e| e.to_string())?;
+    let command = cell_text_command(slide_id, shape_index, row, col, text, rich_text);
+    session
+        .execute(Box::new(command))
+        .map_err(|e| e.to_string())?;
     let snapshot = state.changed_snapshot(session.deck());
     drop(guard);
     schedule_recovery(&app, &state);
     Ok(snapshot)
+}
+
+fn cell_text_command(
+    slide_id: String,
+    shape_index: usize,
+    row: usize,
+    col: usize,
+    text: String,
+    rich_text: Option<Vec<ParagraphDto>>,
+) -> slides_core::SetCellText {
+    match rich_text {
+        Some(paragraphs) => slides_core::SetCellText::rich(
+            slide_id,
+            shape_index,
+            row,
+            col,
+            paragraphs.iter().map(paragraph_from_dto).collect(),
+        ),
+        None => slides_core::SetCellText::new(slide_id, shape_index, row, col, text),
+    }
 }
 
 /// Merge-patches a cell's style (fill, borders, and/or alignment) and returns
@@ -2934,6 +3159,84 @@ pub fn export_pdf(file_path: String, state: State<'_, AppState>) -> Result<(), S
     Ok(())
 }
 
+/// Lists supported raster export font substitutions for one slide or the deck.
+#[tauri::command]
+pub fn get_export_font_warnings(
+    slide_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<WarningDto>, String> {
+    let guard = state.session.lock().map_err(|e| e.to_string())?;
+    let session = guard.as_ref().ok_or("no deck is open")?;
+    let substitutions = slides_pdf::font_substitutions(session.deck(), slide_id.as_deref())
+        .map_err(|e| e.to_string())?;
+    Ok(substitutions
+        .into_iter()
+        .map(|substitution| WarningDto {
+            slide_id: substitution.slide_id,
+            message: format!(
+                "Requested font “{}” will use “{}” in this export.",
+                substitution.requested, substitution.substitute
+            ),
+        })
+        .collect())
+}
+
+/// Lists known ODP conversion losses before the user chooses the destination.
+#[tauri::command]
+pub fn get_odp_export_warnings(state: State<'_, AppState>) -> Result<Vec<WarningDto>, String> {
+    let guard = state.session.lock().map_err(|e| e.to_string())?;
+    let session = guard.as_ref().ok_or("no deck is open")?;
+    let document = state.document.lock().map_err(|e| e.to_string())?;
+    Ok(odp_export_warnings(session.deck(), &document))
+}
+
+fn odp_export_warnings(deck: &slides_core::Deck, document: &DocumentStatus) -> Vec<WarningDto> {
+    let mut warnings: Vec<_> = slides_odp::export_warnings(deck)
+        .into_iter()
+        .map(|warning| WarningDto {
+            slide_id: warning.slide_id.unwrap_or_default(),
+            message: warning.message,
+        })
+        .collect();
+    if document.path.is_some() && document.import_source.is_none() {
+        warnings.insert(0, WarningDto {
+            slide_id: String::new(),
+            message: "ODP removes the links to PowerPoint masters and layouts. Artwork inherited from them may be omitted.".into(),
+        });
+    }
+    warnings
+}
+
+/// Writes an ODP copy atomically with the conversion losses the user reviewed.
+#[tauri::command]
+pub fn export_odp(
+    file_path: String,
+    expected_warnings: Vec<WarningDto>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    export_odp_copy(Path::new(&file_path), &expected_warnings, &state)
+}
+
+fn export_odp_copy(
+    destination: &Path,
+    expected_warnings: &[WarningDto],
+    state: &AppState,
+) -> Result<(), String> {
+    if !has_extension(destination, "odp") {
+        return Err("Choose an OpenDocument (.odp) file for export".into());
+    }
+    let guard = state.session.lock().map_err(|e| e.to_string())?;
+    let session = guard.as_ref().ok_or("no deck is open")?;
+    let document = state.document.lock().map_err(|e| e.to_string())?;
+    protect_import_source(&document, destination)?;
+    let deck = session.deck();
+    if odp_export_warnings(deck, &document) != expected_warnings {
+        return Err("The ODP conversion warnings changed. Review them and export again.".into());
+    }
+    let bytes = slides_odp::save(deck).map_err(|e| e.to_string())?;
+    crate::document::atomic_save(destination, &bytes)
+}
+
 /// Builds render dimensions for a deck: the deck's `slide_size` when set, else
 /// the default 16:9.
 fn render_options(deck: &slides_core::Deck) -> slides_render::RenderOptions {
@@ -3010,8 +3313,7 @@ pub fn set_sections(
 }
 
 /// Sets or clears the rich-text speaker notes for a slide and returns the
-/// updated deck snapshot. Pass `None` to clear rich notes (falling back to the
-/// plain `notes` field).
+/// updated deck snapshot. Pass `None` to retain the notes as plain text.
 #[tauri::command]
 pub fn set_rich_notes(
     slide_id: String,
@@ -3136,8 +3438,9 @@ pub fn compute_morph(
     Ok(frames.into_iter().map(morph_frame_to_dto).collect())
 }
 
-/// Opens the dual-display presenter: a presenter control window and a
-/// separate fullscreen audience window, both driven from the current deck.
+/// Opens the presenter and its audience window from the current deck.
+/// The audience uses a separate display when one is available; on a single
+/// display it remains windowed so it cannot hide the presenter in a Space.
 ///
 /// If the presenter windows are already open they are focused instead of being
 /// recreated (window labels must be unique). Navigation is owned by the
@@ -3150,19 +3453,27 @@ pub fn start_presenter(app: AppHandle, state: State<'_, AppState>) -> Result<(),
             return Err("no deck is open".to_string());
         }
     }
-    *state.presenter_index.lock().map_err(|e| e.to_string())? = 0;
-
     // If the presenter is already open, focus the existing windows instead of
     // erroring on a duplicate window label.
     if let Some(existing) = app.get_webview_window("presenter") {
-        let _ = existing.set_focus();
-        if let Some(audience) = app.get_webview_window("audience") {
-            let _ = audience.set_focus();
-        }
-        return Ok(());
+        return existing.set_focus().map_err(|e| e.to_string());
     }
+    *state.presenter_index.lock().map_err(|e| e.to_string())? = 0;
 
-    tauri::WebviewWindowBuilder::new(
+    let monitors = app.available_monitors().unwrap_or_default();
+    let current_position = app
+        .get_webview_window("main")
+        .and_then(|window| window.current_monitor().ok().flatten())
+        .map(|monitor| *monitor.position());
+    let audience_monitor = if monitors.len() > 1 {
+        monitors
+            .iter()
+            .find(|monitor| Some(*monitor.position()) != current_position)
+    } else {
+        None
+    };
+
+    let presenter = tauri::WebviewWindowBuilder::new(
         &app,
         "presenter",
         tauri::WebviewUrl::App("index.html#/presenter".into()),
@@ -3172,16 +3483,56 @@ pub fn start_presenter(app: AppHandle, state: State<'_, AppState>) -> Result<(),
     .build()
     .map_err(|e| e.to_string())?;
 
-    tauri::WebviewWindowBuilder::new(
+    let audience = tauri::WebviewWindowBuilder::new(
         &app,
         "audience",
         tauri::WebviewUrl::App("index.html#/audience".into()),
     )
     .title("900Slides — Audience")
-    .fullscreen(true)
+    .inner_size(960.0, 540.0)
+    .focused(false)
     .build()
     .map_err(|e| e.to_string())?;
+    if let Some(monitor) = audience_monitor {
+        audience
+            .set_position(*monitor.position())
+            .map_err(|e| e.to_string())?;
+        audience.set_fullscreen(true).map_err(|e| e.to_string())?;
+    }
+    presenter.set_focus().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Returns keyboard control to the presenter from the audience window.
+#[tauri::command]
+pub fn return_to_presenter(app: AppHandle) -> Result<(), String> {
+    app.get_webview_window("presenter")
+        .ok_or_else(|| "presenter window is not open".to_string())?
+        .set_focus()
+        .map_err(|e| e.to_string())
+}
+
+/// Closes presentation windows and returns focus to the editor.
+#[tauri::command]
+pub fn stop_presenter(app: AppHandle) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for label in ["audience", "presenter"] {
+        if let Some(window) = app.get_webview_window(label) {
+            if let Err(error) = window.close() {
+                errors.push(format!("could not close {label}: {error}"));
+            }
+        }
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        if let Err(error) = main.set_focus() {
+            errors.push(format!("could not focus editor: {error}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Returns the current presenter view state.
@@ -3247,33 +3598,45 @@ pub fn list_recovery_snapshots(
 /// Restores a recovery snapshot as the current deck.
 #[tauri::command]
 pub fn restore_recovery(id: String, state: State<'_, AppState>) -> Result<DeckSnapshot, String> {
-    let path = {
+    restore_snapshot(id, &state)
+}
+
+fn restore_snapshot(id: String, state: &AppState) -> Result<DeckSnapshot, String> {
+    if !is_recovery_snapshot_name(Path::new(&id)) {
+        return Err("Invalid recovery snapshot filename".into());
+    }
+    let (bytes, digest, import_source) = {
         let tracker = state.recovery.lock().map_err(|e| e.to_string())?;
-        sanitize_recovery_id(&tracker.dir, &id)?
+        let path = sanitize_recovery_id(&tracker.dir, &id)?;
+        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let import_source = recovery_import_source(&path, &digest);
+        (bytes, digest, import_source)
     };
-    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
     let session = slides_pptx::load(&bytes).map_err(|e| e.to_string())?;
-    let mut snapshot = state.snapshot(session.deck());
-    snapshot.warnings = session
-        .loss_ledger()
-        .warnings()
-        .iter()
-        .map(warning_to_dto)
-        .collect();
-    replace_session(&state, session, None, true, false)?;
-    *state.presenter_index.lock().map_err(|e| e.to_string())? = 0;
-    Ok(snapshot)
+    let source = RestoredSnapshot { id, digest };
+    replace_session(
+        state,
+        session,
+        DocumentStatus {
+            import_source,
+            is_dirty: true,
+            ..DocumentStatus::default()
+        },
+        false,
+        Some(source),
+    )
 }
 
 /// Discards a recovery snapshot file.
 #[tauri::command]
 pub fn discard_recovery(id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let path = {
-        let tracker = state.recovery.lock().map_err(|e| e.to_string())?;
-        sanitize_recovery_id(&tracker.dir, &id)?
-    };
-    fs::remove_file(&path).map_err(|e| e.to_string())?;
-    Ok(())
+    if !is_recovery_snapshot_name(Path::new(&id)) {
+        return Err("Invalid recovery snapshot filename".into());
+    }
+    let tracker = state.recovery.lock().map_err(|e| e.to_string())?;
+    let path = sanitize_recovery_id(&tracker.dir, &id)?;
+    remove_recovery_snapshot(&path).map_err(|e| e.to_string())
 }
 
 /// Checks `text` for en-US misspellings, returning each flagged word with its
@@ -3351,7 +3714,7 @@ fn presenter_state_at(state: &AppState) -> Result<PresenterState, String> {
     }
     let current = slide_to_dto(&slides[idx]);
     let next = slides.get(idx + 1).map(slide_to_dto);
-    let notes = slides.get(idx).map(|s| s.notes.clone()).unwrap_or_default();
+    let notes = slides[idx].speaker_notes_text();
     Ok(PresenterState {
         body_font: session.deck().theme.body_font.clone(),
         heading_font: session.deck().theme.heading_font.clone(),
@@ -3535,17 +3898,22 @@ fn schedule_recovery(app: &AppHandle, state: &State<'_, AppState>) {
 
             // Expensive PPTX serialization happens only after the deck has
             // been idle for the full debounce interval.
-            let bytes = {
-                let Ok(mut guard) = state.session.lock() else {
+            let recovery = {
+                let Ok(guard) = state.session.lock() else {
                     return;
                 };
-                let Some(session) = guard.as_mut() else {
+                let Some(session) = guard.as_ref() else {
                     return;
                 };
                 if session.deck().id != work.deck_id {
                     None
                 } else {
-                    slides_pptx::save(session).ok()
+                    let Ok(document) = state.document.lock() else {
+                        return;
+                    };
+                    slides_pptx::save(session)
+                        .ok()
+                        .map(|bytes| (bytes, document.import_source.clone()))
                 }
             };
 
@@ -3555,14 +3923,19 @@ fn schedule_recovery(app: &AppHandle, state: &State<'_, AppState>) {
             if !tracker.is_current(&work) {
                 continue;
             };
-            let Some(bytes) = bytes else {
+            let Some((bytes, import_source)) = recovery else {
                 tracker.finish_if_current(&work);
                 return;
             };
             // Keep the tracker locked through the atomic write. Deck switches
             // and manual saves cancel through this same mutex, so a canceled
             // generation cannot be written after the replacement/save.
-            let _ = write_recovery_snapshot(&tracker.dir, &work.deck_id, &bytes);
+            let _ = write_recovery_snapshot(
+                &tracker.dir,
+                &work.deck_id,
+                &bytes,
+                import_source.as_deref(),
+            );
             if tracker.finish_if_current(&work) {
                 return;
             }
@@ -3570,11 +3943,9 @@ fn schedule_recovery(app: &AppHandle, state: &State<'_, AppState>) {
     });
 }
 
-fn cancel_pending_recovery(state: &AppState) {
+fn cancel_pending_recovery(state: &AppState, tracker: &mut RecoveryTracker) {
     let token = state.recovery_token.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Ok(mut tracker) = state.recovery.lock() {
-        tracker.cancel(token);
-    }
+    tracker.cancel(token);
 }
 
 fn sanitize_recovery_id(dir: &Path, id: &str) -> Result<PathBuf, String> {
@@ -3595,51 +3966,118 @@ fn sanitize_recovery_id(dir: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(canonical_joined)
 }
 
-fn write_recovery_snapshot(dir: &Path, deck_id: &str, bytes: &[u8]) -> Result<(), String> {
+fn write_recovery_snapshot(
+    dir: &Path,
+    deck_id: &str,
+    bytes: &[u8],
+    import_source: Option<&str>,
+) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let timestamp = SystemTime::now()
+    let mut timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_millis() as u64;
-    let path = dir.join(format!("{deck_id}_{timestamp}.pptx"));
+    let mut path = dir.join(format!("{deck_id}_{timestamp}.pptx"));
+    while path.exists() || path.with_extension("odp-source").exists() {
+        timestamp += 1;
+        path = dir.join(format!("{deck_id}_{timestamp}.pptx"));
+    }
+    let source_path = path.with_extension("odp-source");
+    if let Some(import_source) = import_source {
+        // Keep local source identity beside the recovery copy so it never
+        // reaches the PPTX file the user saves or shares.
+        let source = RecoveryImportSource {
+            snapshot_digest: Sha256::digest(bytes).into(),
+            path: import_source.into(),
+        };
+        let source_bytes = serde_json::to_vec(&source).map_err(|e| e.to_string())?;
+        crate::document::atomic_save(&source_path, &source_bytes)?;
+    }
     // Write atomically (temp file + fsync + rename) so a crash or power loss
     // during the write cannot truncate the snapshot. Only delete older
     // snapshots after the rename succeeds.
-    crate::document::atomic_save(&path, bytes)?;
-    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let other = entry.path();
-        if other == path {
-            continue;
+    if let Err(error) = crate::document::atomic_save(&path, bytes) {
+        // A post-rename sync error may leave a readable recovery copy.
+        if fs::metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            let _ = fs::remove_file(source_path);
         }
-        if let Some(stem) = other.file_stem().and_then(|s| s.to_str()) {
-            if let Some(pos) = stem.rfind('_') {
-                if &stem[..pos] == deck_id {
-                    fs::remove_file(&other).ok();
-                }
-            }
-        }
+        return Err(error);
     }
+    retire_deck_snapshots_except(dir, deck_id, Some(&path));
     Ok(())
 }
 
-fn retire_recovery(state: &AppState, deck_id: &str) {
-    let token = state.recovery_token.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Ok(mut tracker) = state.recovery.lock() {
-        tracker.cancel(token);
-        if let Ok(entries) = fs::read_dir(&tracker.dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    if let Some(pos) = stem.rfind('_') {
-                        if &stem[..pos] == deck_id {
-                            fs::remove_file(&path).ok();
-                        }
+fn recovery_import_source(path: &Path, digest: &[u8; 32]) -> Option<String> {
+    let bytes = fs::read(path.with_extension("odp-source")).ok()?;
+    let source: RecoveryImportSource = serde_json::from_slice(&bytes).ok()?;
+    (source.snapshot_digest == *digest && has_extension(Path::new(&source.path), "odp"))
+        .then_some(source.path)
+}
+
+fn remove_recovery_snapshot(path: &Path) -> std::io::Result<()> {
+    fs::remove_file(path)?;
+    let _ = fs::remove_file(path.with_extension("odp-source"));
+    Ok(())
+}
+
+fn retire_deck_snapshots(dir: &Path, deck_id: &str) {
+    retire_deck_snapshots_except(dir, deck_id, None);
+}
+
+fn retire_deck_snapshots_except(dir: &Path, deck_id: &str, active_snapshot: Option<&Path>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if active_snapshot == Some(path.as_path()) || !has_extension(&path, "pptx") {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if let Some(pos) = stem.rfind('_') {
+                    if &stem[..pos] == deck_id {
+                        let _ = remove_recovery_snapshot(&path);
                     }
                 }
             }
         }
     }
+}
+
+fn is_recovery_snapshot_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx"))
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.contains('_'))
+}
+
+fn is_recovery_destination(dir: &Path, destination: &Path) -> bool {
+    let Ok(recovery_dir) = dir.canonicalize() else {
+        return false;
+    };
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    (is_recovery_snapshot_name(destination)
+        && parent.canonicalize().is_ok_and(|dir| dir == recovery_dir))
+        || destination.canonicalize().is_ok_and(|path| {
+            path.parent() == Some(recovery_dir.as_path()) && is_recovery_snapshot_name(&path)
+        })
+}
+
+fn retire_restored_snapshot(dir: &Path, source: &RestoredSnapshot) -> std::io::Result<()> {
+    let path = dir.join(&source.id);
+    let mut file = fs::File::open(&path)?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    drop(file);
+    let current: [u8; 32] = digest.finalize().into();
+    if current == source.digest {
+        remove_recovery_snapshot(&path)?;
+    }
+    Ok(())
 }
 
 fn theme_to_dto(theme: &slides_core::Theme) -> ThemeSnapshot {
@@ -3744,6 +4182,7 @@ fn slide_to_dto(slide: &slides_core::Slide) -> SlideSnapshot {
         id: slide.id.clone(),
         notes: slide.notes.clone(),
         shapes: slide.shapes.iter().map(shape_to_dto).collect(),
+        background: slide.background.map(color_to_dto),
         transition: slide.transition.as_ref().map(transition_to_dto),
         animation: slide.animation.as_ref().map(animation_to_dto),
         rich_notes: slide
@@ -3774,6 +4213,7 @@ fn shape_to_dto(shape: &slides_core::Shape) -> ShapeSnapshot {
             id,
             transform: transform_to_dto(image.transform),
             media_ref: image.media_ref.clone(),
+            alt_text: image.alt_text.clone(),
             crop: image.crop.as_ref().map(crop_to_dto),
         }),
         slides_core::Shape::Geometric(geometric) => {
@@ -4160,6 +4600,9 @@ fn table_borders_to_core(borders: TableBordersDto) -> slides_core::TableBorders 
 fn table_cell_to_dto(cell: &slides_core::TableCell) -> TableCellDto {
     TableCellDto {
         text: cell.text.clone(),
+        rich_text: cell
+            .rich_paragraphs()
+            .map(|paragraphs| paragraphs.iter().map(paragraph_to_dto).collect()),
         fill: cell.fill.as_ref().map(fill_to_dto),
         borders: cell.borders.as_ref().map(table_borders_to_dto),
         align: cell_align_to_dto(cell.align),
@@ -4391,6 +4834,12 @@ fn paragraph_to_dto(paragraph: &slides_core::Paragraph) -> ParagraphDto {
 
 fn paragraph_style_to_dto(style: &slides_core::ParagraphStyle) -> ParagraphStyleDto {
     ParagraphStyleDto {
+        alignment: style.alignment,
+        line_spacing: style.line_spacing,
+        space_before: style.space_before,
+        space_after: style.space_after,
+        default_tab_size: style.default_tab_size,
+        tab_stops: style.tab_stops.clone(),
         heading: style.heading.map(|level| match level {
             slides_core::HeadingLevel::H1 => HeadingLevelDto::H1,
             slides_core::HeadingLevel::H2 => HeadingLevelDto::H2,
@@ -4441,10 +4890,11 @@ fn run_from_dto(run: &RunDto) -> slides_core::Run {
             VerticalAlignDto::Superscript => slides_core::VerticalAlign::Superscript,
             VerticalAlignDto::Subscript => slides_core::VerticalAlign::Subscript,
         },
-        link: run
-            .link
-            .as_ref()
-            .and_then(|link| slides_core::Link::new(link.url.clone()).ok()),
+        link: run.link.as_ref().and_then(|link| {
+            let mut validated = slides_core::Link::new(link.url.clone()).ok()?;
+            validated.display.clone_from(&link.display);
+            Some(validated)
+        }),
         code: run.code,
         font_family: run.font_family.clone(),
         color: run.color.as_ref().map(|color| slides_core::Color {
@@ -4471,6 +4921,12 @@ fn paragraph_from_dto(dto: &ParagraphDto) -> slides_core::Paragraph {
 
 fn paragraph_style_to_core(style: &ParagraphStyleDto) -> slides_core::ParagraphStyle {
     slides_core::ParagraphStyle {
+        alignment: style.alignment,
+        line_spacing: style.line_spacing,
+        space_before: style.space_before,
+        space_after: style.space_after,
+        default_tab_size: style.default_tab_size,
+        tab_stops: style.tab_stops.clone(),
         heading: style.heading.map(|level| match level {
             HeadingLevelDto::H1 => slides_core::HeadingLevel::H1,
             HeadingLevelDto::H2 => slides_core::HeadingLevel::H2,
@@ -4623,7 +5079,343 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn test_app_dir(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("900slides-{name}-{}", std::process::id()))
+        std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("900slides-{name}-{}", std::process::id()))
+    }
+
+    fn write_sample_odp(path: &std::path::Path) -> Vec<u8> {
+        use slides_core::{Deck, Paragraph, Rect, Run, Shape, Slide, SlideSize, TextBox};
+
+        let mut deck = Deck::new();
+        deck.slide_size = Some(SlideSize::standard_4_3());
+        deck.slides.push(Slide {
+            id: "sample-1".into(),
+            shapes: vec![Shape::TextBox(TextBox {
+                id: "title".into(),
+                frame: Rect::new(360_000.0, 360_000.0, 3_600_000.0, 720_000.0),
+                paragraphs: vec![Paragraph {
+                    runs: vec![Run::new("Imported title")],
+                    ..Paragraph::default()
+                }],
+            })],
+            ..Slide::default()
+        });
+        deck.slides.push(Slide {
+            id: "sample-2".into(),
+            ..Slide::default()
+        });
+        let bytes = slides_odp::save(&deck).unwrap();
+        fs::write(path, &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn pptx_conflict_preserves_editor_and_recovery_then_save_as_rebases() {
+        use crate::document::PPTX_SAVE_CONFLICT;
+
+        let app_dir = test_app_dir("pptx-conflict");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let source = app_dir.join("current.pptx");
+        let source_path = source.to_string_lossy().into_owned();
+        let original = slides_pptx::create_blank_pptx();
+        fs::write(&source, &original).unwrap();
+        let snapshot = super::open_presentation(source_path.clone(), false, &state).unwrap();
+        let notes = "Notes edited in this session";
+        {
+            let mut session = state.session.lock().unwrap();
+            let session = session.as_mut().unwrap();
+            session
+                .execute(Box::new(slides_core::SetRichNotes::new(
+                    &snapshot.slides[0].id,
+                    Some(vec![slides_core::Paragraph {
+                        runs: vec![slides_core::Run::new(notes)],
+                        ..slides_core::Paragraph::default()
+                    }]),
+                )))
+                .unwrap();
+            state.changed_snapshot(session.deck());
+        }
+        super::flush_current_recovery(&state).unwrap();
+        let recovery = fs::read_dir(app_dir.join("recovery"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| super::is_recovery_snapshot_name(path))
+            .unwrap();
+        let recovered = fs::read(&recovery).unwrap();
+        let work = {
+            let mut tracker = state.recovery.lock().unwrap();
+            let token = state.recovery_token.fetch_add(1, super::Ordering::SeqCst) + 1;
+            let now = Instant::now();
+            tracker.schedule(token, snapshot.id, now);
+            tracker.due_work(now + Duration::from_secs(1)).unwrap()
+        };
+
+        fs::write(&source, b"externally modified").unwrap();
+        for selected in [None, Some(source_path.clone())] {
+            assert_eq!(
+                super::save_current_deck(selected, &state).unwrap_err(),
+                PPTX_SAVE_CONFLICT
+            );
+            assert_eq!(fs::read(&source).unwrap(), b"externally modified");
+            let status = state.document.lock().unwrap();
+            assert_eq!(status.path.as_deref(), Some(source_path.as_str()));
+            assert!(status.is_dirty);
+            assert_eq!(fs::read(&recovery).unwrap(), recovered);
+            assert!(state.recovery.lock().unwrap().is_current(&work));
+        }
+
+        let destination = app_dir.join("copy.pptx");
+        let destination_path = destination.to_string_lossy().into_owned();
+        let saved = super::save_current_deck(Some(destination_path.clone()), &state).unwrap();
+        assert_eq!(saved.path.as_deref(), Some(destination_path.as_str()));
+        assert!(!saved.is_dirty);
+        assert_eq!(fs::read(&source).unwrap(), b"externally modified");
+        assert!(!recovery.exists());
+        assert!(!state.recovery.lock().unwrap().is_current(&work));
+        let reopened = slides_pptx::load(&fs::read(&destination).unwrap()).unwrap();
+        assert_eq!(reopened.deck().slides[0].notes, notes);
+        assert!(super::save_current_deck(None, &state).is_ok());
+        fs::write(&destination, b"another external change").unwrap();
+        assert_eq!(
+            super::save_current_deck(None, &state).unwrap_err(),
+            PPTX_SAVE_CONFLICT
+        );
+        fs::remove_dir_all(app_dir).unwrap();
+    }
+
+    #[test]
+    fn odp_import_edits_save_and_reopen_in_native_format() {
+        let app_dir = test_app_dir("odp-open-save");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let original = app_dir.join("original.ODP");
+        let odf_bytes = write_sample_odp(&original);
+        let original_path = original.to_string_lossy().into_owned();
+        let snapshot = super::open_presentation(original_path.clone(), false, &state).unwrap();
+        assert_eq!(snapshot.slides.len(), 2);
+        {
+            let status = state.document.lock().unwrap();
+            assert_eq!(
+                status.import_source.as_deref(),
+                Some(original_path.as_str())
+            );
+            assert!(status.path.is_none());
+            assert!(status.is_dirty);
+        }
+        assert!(super::save_current_deck(None, &state).is_err());
+        assert!(super::save_current_deck(Some(original_path), &state).is_err());
+
+        let slide_id = snapshot.slides[0].id.clone();
+        {
+            let mut session = state.session.lock().unwrap();
+            let session = session.as_mut().unwrap();
+            session
+                .execute(Box::new(slides_core::EditText::new(
+                    &slide_id,
+                    0,
+                    0,
+                    vec![slides_core::Run::new("Edited imported title")],
+                )))
+                .unwrap();
+            session
+                .execute(Box::new(slides_core::SetRichNotes::new(
+                    &slide_id,
+                    Some(vec![slides_core::Paragraph {
+                        runs: vec![slides_core::Run::new("New speaker note")],
+                        ..slides_core::Paragraph::default()
+                    }]),
+                )))
+                .unwrap();
+        }
+
+        let destination = app_dir.join("native.pptx");
+        let destination_path = destination.to_string_lossy().into_owned();
+        let saved = super::save_current_deck(Some(destination_path.clone()), &state).unwrap();
+        assert_eq!(saved.path.as_deref(), Some(destination_path.as_str()));
+        assert!(!saved.is_dirty);
+        let warning = super::export_odp_copy(&original, &[], &state).unwrap_err();
+        assert!(warning.contains("preserve the original"));
+        #[cfg(unix)]
+        {
+            let alias = app_dir.join("alias.odp");
+            std::os::unix::fs::symlink(&original, &alias).unwrap();
+            let warning = super::export_odp_copy(&alias, &[], &state).unwrap_err();
+            assert!(warning.contains("preserve the original"));
+        }
+        assert_eq!(fs::read(&original).unwrap(), odf_bytes);
+
+        let pptx_bytes = fs::read(&destination).unwrap();
+        let reopened = slides_pptx::load(&pptx_bytes).unwrap();
+        assert_eq!(reopened.deck().slides.len(), 2);
+        assert_eq!(
+            reopened.deck().slide_size,
+            Some(slides_core::SlideSize::standard_4_3())
+        );
+        let slide = &reopened.deck().slides[0];
+        let slides_core::Shape::TextBox(title) = &slide.shapes[0] else {
+            panic!("the imported title should remain editable after native save");
+        };
+        assert_eq!(title.paragraphs[0].runs[0].text, "Edited imported title");
+        assert_eq!(slide.speaker_notes_text(), "New speaker note");
+        fs::remove_dir_all(app_dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn odp_import_still_protects_the_original_after_a_link_moves() {
+        let app_dir = test_app_dir("odp-link-change");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let original = app_dir.join("original.odp");
+        let original_bytes = write_sample_odp(&original);
+        for (link, target, source) in [
+            ("link.odp", &original, app_dir.join("link.odp")),
+            ("folder", &app_dir, app_dir.join("folder/original.odp")),
+        ] {
+            let alias = app_dir.join(link);
+            std::os::unix::fs::symlink(target, &alias).unwrap();
+            super::open_presentation(source.to_string_lossy().into_owned(), true, &state).unwrap();
+            fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(app_dir.join("different"), &alias).unwrap();
+            let error = super::export_odp_copy(&original, &[], &state).unwrap_err();
+            assert!(error.contains("preserve the original"));
+            assert_eq!(fs::read(&original).unwrap(), original_bytes);
+        }
+        fs::remove_dir_all(app_dir).unwrap();
+    }
+
+    #[test]
+    fn odp_export_reviews_losses_and_preserves_active_document() {
+        let app_dir = test_app_dir("odp-copy-export");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let source = app_dir.join("original.odp");
+        let original_bytes = write_sample_odp(&source);
+        super::open_presentation(source.to_string_lossy().into_owned(), false, &state).unwrap();
+        let warnings = {
+            let mut session = state.session.lock().unwrap();
+            let deck = session.as_mut().unwrap().deck_mut();
+            deck.slides[0].transition = Some(slides_core::Transition::new(
+                slides_core::TransitionKind::Fade,
+                400,
+            ));
+            super::odp_export_warnings(deck, &state.document.lock().unwrap())
+        };
+        assert!(warnings
+            .iter()
+            .any(|issue| issue.message.contains("transition")));
+        let destination = app_dir.join("copy.odp");
+        fs::write(&destination, b"existing copy").unwrap();
+        assert!(super::export_odp_copy(&destination, &[], &state).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"existing copy");
+        super::export_odp_copy(&destination, &warnings, &state).unwrap();
+        let exported = slides_odp::load(&fs::read(&destination).unwrap()).unwrap();
+        assert_eq!(exported.slides.len(), 2);
+        assert!(!exported.slides[0].shapes.is_empty());
+        assert_eq!(fs::read(&source).unwrap(), original_bytes);
+        {
+            let status = state.document.lock().unwrap();
+            assert!(status.path.is_none());
+            assert!(status.is_dirty);
+        }
+        assert!(!fs::read_dir(&app_dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".900slides-save-")));
+        fs::remove_dir_all(app_dir).unwrap();
+    }
+
+    #[test]
+    fn odp_export_from_native_pptx_discloses_the_layout_conversion() {
+        let app_dir = test_app_dir("odp-layout-export");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let native = app_dir.join("original.pptx");
+        fs::write(&native, slides_pptx::create_blank_pptx()).unwrap();
+        super::open_presentation(native.to_string_lossy().into_owned(), false, &state).unwrap();
+        let warnings = {
+            let session = state.session.lock().unwrap();
+            let document = state.document.lock().unwrap();
+            super::odp_export_warnings(session.as_ref().unwrap().deck(), &document)
+        };
+        assert!(warnings[0].slide_id.is_empty());
+        assert!(warnings[0]
+            .message
+            .contains("PowerPoint masters and layouts"));
+        let export = app_dir.join("copy.odp");
+        assert!(super::export_odp_copy(&export, &[], &state).is_err());
+        assert!(!export.exists());
+        super::export_odp_copy(&export, &warnings, &state).unwrap();
+        assert!(export.is_file());
+        fs::remove_dir_all(app_dir).unwrap();
+    }
+
+    #[test]
+    fn failed_odp_and_unsupported_open_preserve_the_active_deck() {
+        let app_dir = test_app_dir("odp-open-reject");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let source = app_dir.join("original.odp");
+        write_sample_odp(&source);
+        let source = source.to_string_lossy().into_owned();
+        let first = super::open_presentation(source.clone(), false, &state).unwrap();
+        assert!(super::open_presentation(source.clone(), false, &state).is_err());
+        for filename in ["corrupt.odp", "unsupported.odt"] {
+            let candidate = app_dir.join(filename);
+            fs::write(&candidate, b"invalid presentation").unwrap();
+            assert!(super::open_presentation(
+                candidate.to_string_lossy().into_owned(),
+                true,
+                &state
+            )
+            .is_err());
+        }
+        let session = state.session.lock().unwrap();
+        assert_eq!(session.as_ref().unwrap().deck().id, first.id);
+        let status = state.document.lock().unwrap();
+        assert_eq!(status.import_source, Some(source));
+        assert!(status.is_dirty);
+        fs::remove_dir_all(app_dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_keeps_odp_source_protection_until_native_save() {
+        let app_dir = test_app_dir("odp-recovery-source");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let original = app_dir.join("original.odp");
+        let original_path = original.to_string_lossy().into_owned();
+        let original_bytes = write_sample_odp(&original);
+        super::open_presentation(original_path.clone(), false, &state).unwrap();
+        super::flush_current_recovery(&state).unwrap();
+        drop(state);
+
+        let recovery_dir = app_dir.join("recovery");
+        let snapshot = fs::read_dir(&recovery_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| super::is_recovery_snapshot_name(path))
+            .unwrap();
+        let provenance = snapshot.with_extension("odp-source");
+        assert!(provenance.is_file());
+        assert!(super::recovery_import_source(&snapshot, &[0; 32]).is_none());
+        let id = snapshot.file_name().unwrap().to_string_lossy().into_owned();
+        let state = AppState::with_app_dir(app_dir.clone());
+        super::restore_snapshot(id, &state).unwrap();
+        assert_eq!(
+            state.document.lock().unwrap().import_source,
+            Some(original_path)
+        );
+        let warning = super::export_odp_copy(&original, &[], &state).unwrap_err();
+        assert!(warning.contains("preserve the original"));
+        assert_eq!(fs::read(&original).unwrap(), original_bytes);
+
+        let destination = app_dir.join("recovered.pptx");
+        let status =
+            super::save_current_deck(Some(destination.to_string_lossy().into_owned()), &state)
+                .unwrap();
+        assert!(!status.is_dirty);
+        assert!(!snapshot.exists());
+        assert!(!provenance.exists());
+        slides_pptx::load(&fs::read(destination).unwrap()).unwrap();
+        fs::remove_dir_all(app_dir).unwrap();
     }
 
     #[test]
@@ -4631,6 +5423,7 @@ mod tests {
         let now = Instant::now();
         let mut tracker = RecoveryTracker {
             dir: test_app_dir("recovery-tracker"),
+            restored_snapshot: None,
             pending_token: 0,
             pending_deck_id: None,
             deadline: None,
@@ -4667,6 +5460,7 @@ mod tests {
         let now = Instant::now();
         let mut tracker = RecoveryTracker {
             dir: test_app_dir("recovery-cancel"),
+            restored_snapshot: None,
             pending_token: 0,
             pending_deck_id: None,
             deadline: None,
@@ -4681,6 +5475,110 @@ mod tests {
         assert!(!tracker.is_current(&stale));
         assert!(tracker.due_work(now + Duration::from_secs(2)).is_none());
         assert!(tracker.stop_if_idle());
+    }
+
+    #[test]
+    fn saving_restored_deck_retires_only_its_source_and_current_snapshots() {
+        let app_dir = test_app_dir("recovery-restore-save");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let recovery_dir = app_dir.join("recovery");
+        let bytes = slides_pptx::create_blank_pptx();
+        let source_id = "original_deck_100.pptx";
+        let source = recovery_dir.join(source_id);
+        let sibling = recovery_dir.join("original_deck_101.pptx");
+        let unrelated = recovery_dir.join("other_deck_102.pptx");
+        for path in [&source, &sibling, &unrelated] {
+            fs::write(path, &bytes).unwrap();
+        }
+
+        let restored = super::restore_snapshot(source_id.into(), &state).unwrap();
+        assert_ne!(restored.id, "original_deck");
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        let current = recovery_dir.join(format!("{}_103.pptx", restored.id));
+        fs::write(&current, &bytes).unwrap();
+        let alias = recovery_dir.join("..").join("recovery").join(source_id);
+        for path in [&source, &alias, &current] {
+            let path = path.to_str().unwrap().to_string();
+            let error = super::save_current_deck(Some(path), &state).unwrap_err();
+            assert!(error.contains("managed by recovery"));
+        }
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read(&current).unwrap(), bytes);
+        let now = Instant::now();
+        let work = {
+            let mut tracker = state.recovery.lock().unwrap();
+            let token = state.recovery_token.fetch_add(1, super::Ordering::SeqCst) + 1;
+            tracker.schedule(token, restored.id, now);
+            tracker.due_work(now + Duration::from_millis(750)).unwrap()
+        };
+
+        assert!(super::save_current_deck(None, &state).is_err());
+        let blocked_destination = app_dir.join("blocked.pptx");
+        fs::create_dir(&blocked_destination).unwrap();
+        let blocked_path = blocked_destination.to_str().unwrap().to_string();
+        assert!(super::save_current_deck(Some(blocked_path), &state).is_err());
+        assert!(state.document.lock().unwrap().is_dirty);
+        assert!(state.recovery.lock().unwrap().is_current(&work));
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert!(current.is_file());
+
+        let destination = app_dir.join("saved.pptx");
+        let destination_path = destination.to_str().unwrap().to_string();
+        let status = super::save_current_deck(Some(destination_path.clone()), &state).unwrap();
+        assert_eq!(status.path, Some(destination_path));
+        assert!(!status.is_dirty);
+        slides_pptx::load(&fs::read(destination).unwrap()).unwrap();
+        assert!(!state.recovery.lock().unwrap().is_current(&work));
+        assert!(!source.exists());
+        assert!(!current.exists());
+        assert_eq!(fs::read(sibling).unwrap(), bytes);
+        assert_eq!(fs::read(unrelated).unwrap(), bytes);
+        fs::remove_dir_all(app_dir).unwrap();
+    }
+
+    #[test]
+    fn replacing_restored_deck_preserves_its_source_when_another_deck_is_saved() {
+        let app_dir = test_app_dir("recovery-restore-switch");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let bytes = slides_pptx::create_blank_pptx();
+        let source_id = "original_deck_100.pptx";
+        let source = app_dir.join("recovery").join(source_id);
+        fs::write(&source, &bytes).unwrap();
+        super::restore_snapshot(source_id.into(), &state).unwrap();
+        let session = slides_pptx::load(&bytes).unwrap();
+        super::replace_session(
+            &state,
+            session,
+            super::DocumentStatus::default(),
+            true,
+            None,
+        )
+        .unwrap();
+
+        let destination = app_dir.join("other.pptx");
+        let path = destination.to_str().unwrap().to_string();
+        super::save_current_deck(Some(path), &state).unwrap();
+        assert_eq!(fs::read(source).unwrap(), bytes);
+        fs::remove_dir_all(app_dir).unwrap();
+    }
+
+    #[test]
+    fn saving_restored_deck_preserves_different_contents_at_the_source_filename() {
+        let app_dir = test_app_dir("recovery-source-replaced");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let source_id = "original_deck_100.pptx";
+        let source = app_dir.join("recovery").join(source_id);
+        fs::write(&source, slides_pptx::create_blank_pptx()).unwrap();
+        super::restore_snapshot(source_id.into(), &state).unwrap();
+        let replacement = b"replaced outside of this session";
+        crate::document::atomic_save(&source, replacement).unwrap();
+
+        let destination = app_dir.join("saved.pptx");
+        let path = destination.to_str().unwrap().to_string();
+        super::save_current_deck(Some(path), &state).unwrap();
+        assert_eq!(fs::read(source).unwrap(), replacement);
+        assert!(state.recovery.lock().unwrap().restored_snapshot.is_none());
+        fs::remove_dir_all(app_dir).unwrap();
     }
 
     #[test]
@@ -4874,11 +5772,14 @@ mod tests {
     }
 
     #[test]
-    fn text_edits_preserve_explicit_size_color_and_font_at_the_command_boundary() {
+    fn text_edits_preserve_explicit_size_color_font_and_link_at_the_command_boundary() {
         let mut original = slides_core::Run::new("Original text");
         original.font_size = Some(457_200.0);
         original.color = Some(slides_core::Color::rgb(20, 80, 120));
         original.font_family = Some("Source Serif 4".to_string());
+        let mut link = slides_core::Link::new("https://example.com").expect("valid link");
+        link.display = Some("Example article".to_string());
+        original.link = Some(link);
         let mut dto = super::run_to_dto(&original);
         dto.text = "Edited text".to_string();
         let edited = super::run_from_dto(&dto);
@@ -4886,6 +5787,7 @@ mod tests {
         assert_eq!(edited.font_size, original.font_size);
         assert_eq!(edited.color, original.color);
         assert_eq!(edited.font_family, original.font_family);
+        assert_eq!(edited.link, original.link);
     }
 
     #[test]
@@ -4937,6 +5839,250 @@ mod tests {
         assert!(dto.header_row);
         assert_eq!(dto.rows[0].cells[0].text, "Name");
         assert_eq!(dto.rows[1].cells[1].align, CellAlignDto::Right);
+    }
+
+    #[test]
+    fn formatted_cell_edits_reach_presenter_and_undo_to_plain_text() {
+        let mut session = slides_pptx::load(&slides_pptx::create_blank_pptx()).unwrap();
+        let slide = &mut session.deck_mut().slides[0];
+        let id = slide.id.clone();
+        let index = slide.shapes.len();
+        slide.shapes.push(slides_core::Shape::Table(sample_table()));
+        let payload = serde_json::json!({
+            "text": "Cost 42\nnet",
+            "richText": [
+                {"listStyle": "none", "style": {"alignment": "right"}, "runs": [
+                    {"text": "Cost ", "bold": true, "italic": false, "underline": false},
+                    {"text": "42", "bold": false, "italic": true, "underline": true,
+                     "fontSize": 152400, "fontFamily": "Inter",
+                     "color": {"r": 30, "g": 104, "b": 78, "a": 255}}
+                ]},
+                {"listStyle": "none", "runs": [
+                    {"text": "net", "bold": false, "italic": false, "underline": false}
+                ]}
+            ]
+        });
+        let input: super::TableCellDto = serde_json::from_value(payload).unwrap();
+        let command = super::cell_text_command(
+            id.clone(),
+            index,
+            0,
+            0,
+            input.text.clone(),
+            input.rich_text.clone(),
+        );
+        session.execute(Box::new(command)).unwrap();
+        let slide_cell = |slide: &super::SlideSnapshot| {
+            let super::ShapeSnapshot::Table(table) = &slide.shapes[index] else {
+                panic!("expected the edited table");
+            };
+            table.rows[0].cells[0].clone()
+        };
+        let state = AppState::new();
+        let cell = slide_cell(&state.snapshot(session.deck()).slides[0]);
+        assert_eq!(cell.text, input.text);
+        assert_eq!(cell.align, CellAlignDto::Right);
+        assert_eq!(cell.rich_text, input.rich_text);
+        assert!(session.undo());
+        let plain = slide_cell(&state.snapshot(session.deck()).slides[0]);
+        assert_eq!(plain.text, "Name");
+        assert!(serde_json::to_value(plain)
+            .unwrap()
+            .get("richText")
+            .is_none());
+        assert!(session.redo());
+        *state.session.lock().unwrap() = Some(session);
+        let presenter = super::presenter_state_at(&state).unwrap();
+        assert_eq!(slide_cell(&presenter.current_slide), cell);
+    }
+
+    #[test]
+    fn office_table_fixture_keeps_rich_neighbors_when_the_desktop_rewrites_the_table() {
+        let fixture =
+            include_bytes!("../../../../crates/slides-fixtures/fixtures/wave-35-table.pptx");
+        let mut session = slides_pptx::load(fixture).unwrap();
+        let state = AppState::new();
+        let second = &state.snapshot(session.deck()).slides[1];
+        let (index, table) = second
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, shape)| {
+                if let super::ShapeSnapshot::Table(table) = shape {
+                    Some((i, table))
+                } else {
+                    None
+                }
+            })
+            .expect("fixture table");
+        let mut edited = table.rows[1].cells[0].clone();
+        let runs = &mut edited.rich_text.as_mut().unwrap()[0].runs;
+        assert_eq!(runs[0].text, "Rate ");
+        assert!(runs[0].bold && runs[1].italic && runs[1].underline);
+        assert_ne!(runs[0].color, runs[1].color);
+        runs[1].text.push('!');
+        edited.text.push('!');
+        assert_eq!(table.rows[1].cells[1].text, "Café\nΔ 2");
+        let command = super::cell_text_command(
+            second.id.clone(),
+            index,
+            1,
+            0,
+            edited.text.clone(),
+            edited.rich_text.clone(),
+        );
+        session.execute(Box::new(command)).unwrap();
+        let bytes = slides_pptx::save(&session).unwrap();
+        let reopened = slides_pptx::load(&bytes).unwrap();
+        for deck in [
+            reopened.deck(),
+            &slides_odp::load(&slides_odp::save(session.deck()).unwrap()).unwrap(),
+        ] {
+            let snapshot = state.snapshot(deck);
+            let saved = snapshot.slides[1]
+                .shapes
+                .iter()
+                .find_map(|s| match s {
+                    super::ShapeSnapshot::Table(table) => Some(table),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(saved.rows.len(), 10);
+            assert_eq!(saved.rows[1].cells[0].rich_text, edited.rich_text);
+            for (row, col) in [(0, 0), (1, 1), (2, 0), (9, 4)] {
+                let expected = &table.rows[row].cells[col];
+                let actual = &saved.rows[row].cells[col];
+                assert_eq!(actual.text, expected.text);
+                assert_eq!(actual.rich_text, expected.rich_text, "row {row} col {col}");
+            }
+        }
+    }
+
+    #[test]
+    fn table_spacing_and_tabs_survive_desktop_edits_history_and_native_save() {
+        let fixture =
+            include_bytes!("../../../../crates/slides-fixtures/fixtures/wave-36-table.pptx");
+        let mut session = slides_pptx::load(fixture).unwrap();
+        assert!(session.loss_ledger().warnings().is_empty());
+        let slide = &session.deck().slides[1];
+        let (index, table) = slide
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| match s {
+                slides_core::Shape::Table(t) => Some((i, t)),
+                _ => None,
+            })
+            .unwrap();
+        let mut expected = super::table_to_dto(table);
+        let original = expected.rows[1].cells[2].clone();
+        let mut payload = serde_json::to_value(&original).unwrap();
+        assert_eq!(payload["text"], "A\t12.5");
+        let style = &mut payload["richText"][0]["style"];
+        assert_eq!(style["lineSpacing"]["percent"], 115000);
+        assert_eq!(style["spaceBefore"]["points"], 200);
+        assert_eq!(style["spaceAfter"]["points"], 300);
+        assert_eq!(style["defaultTabSize"], 228600);
+        assert_eq!(style["tabStops"][0]["position"], 558800);
+        assert_eq!(style["tabStops"][0]["alignment"], "decimal");
+        style["spaceAfter"] = serde_json::json!({"points": 0});
+        style["tabStops"][0]["position"] = serde_json::json!(609600);
+        let edited: super::TableCellDto = serde_json::from_value(payload).unwrap();
+        expected.rows[1].cells[2] = edited.clone();
+        let command =
+            super::cell_text_command(slide.id.clone(), index, 1, 2, edited.text, edited.rich_text);
+        session.execute(Box::new(command)).unwrap();
+        assert!(session.undo());
+        let state = AppState::new();
+        let snapshot = state.snapshot(session.deck());
+        let super::ShapeSnapshot::Table(undone) = &snapshot.slides[1].shapes[index] else {
+            panic!("expected table after undo");
+        };
+        assert_eq!(undone.rows[1].cells[2], original);
+        assert!(session.redo());
+        let reopened = slides_pptx::load(&slides_pptx::save(&session).unwrap()).unwrap();
+        assert!(reopened.loss_ledger().warnings().is_empty());
+        let snapshot = state.snapshot(reopened.deck());
+        let super::ShapeSnapshot::Table(saved) = &snapshot.slides[1].shapes[index] else {
+            panic!("expected table after reopening");
+        };
+        assert_eq!(saved.rows.len(), expected.rows.len());
+        for (row, want) in saved.rows.iter().zip(&expected.rows) {
+            assert_eq!(row.cells.len(), want.cells.len());
+            for (cell, want) in row.cells.iter().zip(&want.cells) {
+                assert_eq!(cell.rich_text, want.rich_text, "cell {:?}", want.text);
+            }
+        }
+    }
+
+    #[test]
+    fn odp_copy_and_native_save_retain_relative_table_gaps_and_repeating_tabs() {
+        let app_dir = test_app_dir("table-odp-spacing");
+        let state = AppState::with_app_dir(app_dir.clone());
+        let source = app_dir.join("source.pptx");
+        let copy = app_dir.join("copy.odp");
+        let native = app_dir.join("converted.pptx");
+        let fixture =
+            include_bytes!("../../../../crates/slides-fixtures/fixtures/wave-37-table.pptx");
+        fs::write(&source, fixture).unwrap();
+        let open_table = |path: &std::path::Path| {
+            let snapshot =
+                super::open_presentation(path.to_string_lossy().into_owned(), false, &state)
+                    .unwrap();
+            snapshot.slides[1]
+                .shapes
+                .iter()
+                .find_map(|s| match s {
+                    super::ShapeSnapshot::Table(table) => Some(table.rows.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let original = open_table(&source);
+        let warnings = super::odp_export_warnings(
+            state.session.lock().unwrap().as_ref().unwrap().deck(),
+            &state.document.lock().unwrap(),
+        );
+        assert!(warnings
+            .iter()
+            .any(|w| w.message.contains("fixed ODP margin")));
+        super::export_odp_copy(&copy, &warnings, &state).unwrap();
+        let imported = open_table(&copy);
+        super::save_current_deck(Some(native.to_string_lossy().into_owned()), &state).unwrap();
+        for rows in [imported, open_table(&native)] {
+            assert_eq!(rows.len(), 10);
+            assert_eq!(rows[2].cells[2].text, "A\tB\tC");
+            for (row, want) in rows.iter().zip(&original) {
+                assert_eq!(row.cells.len(), 5);
+                for (cell, expected) in row.cells.iter().zip(&want.cells) {
+                    assert_eq!(
+                        cell.rich_text, expected.rich_text,
+                        "cell {:?}",
+                        expected.text
+                    );
+                }
+            }
+        }
+        assert_eq!(fs::read(&source).unwrap(), fixture);
+        fs::remove_dir_all(app_dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_table_cell_snapshots_still_accept_plain_edits() {
+        let input: super::TableCellDto = serde_json::from_str(r#"{"text":"Plain"}"#).unwrap();
+        let mut session = slides_pptx::load(&slides_pptx::create_blank_pptx()).unwrap();
+        let slide = &mut session.deck_mut().slides[0];
+        let index = slide.shapes.len();
+        slide.shapes.push(slides_core::Shape::Table(sample_table()));
+        let command =
+            super::cell_text_command(slide.id.clone(), index, 0, 0, input.text, input.rich_text);
+        session.execute(Box::new(command)).unwrap();
+        let slides_core::Shape::Table(table) = &session.deck().slides[0].shapes[index] else {
+            panic!("expected the edited table");
+        };
+        let cell = table.cell(0, 0).unwrap();
+        assert_eq!(cell.text, "Plain");
+        assert!(cell.rich_paragraphs().is_none());
     }
 
     #[test]

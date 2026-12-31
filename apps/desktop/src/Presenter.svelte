@@ -2,6 +2,7 @@
   import { invoke } from '@tauri-apps/api/core'
   import { emit } from '@tauri-apps/api/event'
   import SlideCanvas from './SlideCanvas.svelte'
+  import { fitCanvasScale } from './lib/canvasScale.js'
   import type {
     ColorDto,
     MorphFrameDto,
@@ -26,6 +27,7 @@
     type Vec2,
   } from './lib/presenter'
   import { codeStepCount } from './lib/codeSteps'
+  import { shouldHandlePresenterKey } from './lib/presenterKeyboard.js'
 
   /** Presenter view state from Rust. */
   let presenterState = $state<PresenterState | null>(null)
@@ -53,6 +55,18 @@
 
   /** Bound main slide stage element, used for coordinate mapping and overlays. */
   let stageEl = $state<HTMLElement | null>(null)
+  let stageFocused = false
+  let stageWidth = $state(0)
+  let stageHeight = $state(0)
+  const slideWidthEmu = $derived(presenterState?.slideSize?.widthEmu ?? 12_192_000)
+  const slideHeightEmu = $derived(presenterState?.slideSize?.heightEmu ?? 6_858_000)
+  const stageScale = $derived(fitCanvasScale(stageWidth, stageHeight, slideWidthEmu, slideHeightEmu, 0))
+
+  let previewWidth = $state(0)
+  const previewScale = $derived(Math.min(
+    0.25, fitCanvasScale(previewWidth, stageHeight, slideWidthEmu, slideHeightEmu, 0),
+  ))
+
   /** Rendered main slide box in stage-local pixels. */
   let slideRect = $state<SlideRect | null>(null)
 
@@ -73,6 +87,7 @@
   let filterPanelOpen = $state(false)
   /** Bound filter popover root, used to ignore clicks inside it. */
   let filterPanelEl = $state<HTMLElement | null>(null)
+  let filterButtonEl = $state<HTMLButtonElement | null>(null)
   /** Debounced persistence of projector filters (coalesces slider drags). */
   let persistFilters: ((settings: PresenterSettingsDto) => void) | null = null
 
@@ -144,23 +159,22 @@
     }, 300)
   })
 
-  // Keep the main slide box measurement current as the window resizes.
   $effect(() => {
-    const stage = stageEl
-    if (!stage) return
-    const update = (): void => {
-      slideRect = slideRectFromStage(stage)
+    if (stageEl && !stageFocused) {
+      stageFocused = true
+      stageEl.focus()
     }
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(stage)
-    return () => observer.disconnect()
   })
 
-  // Re-measure after a slide change, since re-rendering resets the layout.
+  // The transformed rectangle changes when the stage resizes or the
+  // slide's scale changes. Re-read it after Svelte updates the canvas.
   $effect(() => {
+    void stageWidth
+    void stageHeight
+    void slideWidthEmu
+    void slideHeightEmu
     void presenterState?.currentSlide.id
-    if (stageEl) slideRect = slideRectFromStage(stageEl)
+    slideRect = slideRectFromStage(stageEl)
   })
 
   // When a morph is active and both canvases are rendered, drive the
@@ -425,8 +439,7 @@
 
   /** Closes both presenter windows. */
   function close(): void {
-    void emit(PRESENTER_EVENTS.exit)
-    window.close()
+    void invoke('stop_presenter')
   }
 
   /** Toggles the laser pointer and persists the new default to the deck. */
@@ -553,16 +566,23 @@
     if (drawing) drawing = false
   }
 
-  /** Closes the filter popover on any outside click, then advances when not drawing. */
+  /** Closes the filter popover on outside click; only stage clicks advance. */
   function onWindowClick(event: MouseEvent): void {
     if (filterPanelEl && filterPanelEl.contains(event.target as Node)) return
     filterPanelOpen = false
-    if (highlighterOn) return
+    if (highlighterOn || !stageEl?.contains(event.target as Node)) return
     next()
   }
 
   /** Keyboard control for presenter navigation and tools. */
   function handleKey(event: KeyboardEvent): void {
+    if (event.key === 'Escape' && filterPanelOpen && !event.defaultPrevented) {
+      event.preventDefault()
+      filterPanelOpen = false
+      filterButtonEl?.focus()
+      return
+    }
+    if (!shouldHandlePresenterKey(event)) return
     if (event.key === 'ArrowRight' || event.key === 'ArrowDown' || event.key === ' ' || event.key === 'PageDown') {
       event.preventDefault()
       next()
@@ -635,19 +655,23 @@
 
 <svelte:window onclick={onWindowClick} onpointerup={onWindowPointerUp} />
 
-<div class="presenter" role="application" aria-label="Presenter view" tabindex="-1">
+<main class="presenter" aria-label="Presenter view">
   {#if rehearsing}
     <div class="rehearse-banner" role="status" aria-live="polite">
       Rehearsing&hellip; press <kbd>Esc</kbd> or click <strong>Done</strong> to save timings.
     </div>
   {/if}
   {#if presenterState}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex: the stage is the keyboard navigation surface -->
     <div
       class="stage"
       class:tool-active={laserOn || highlighterOn}
       bind:this={stageEl}
+      bind:clientWidth={stageWidth}
+      bind:clientHeight={stageHeight}
       role="group"
-      aria-label="Slide stage"
+      aria-label="Slide stage. Use arrow keys or space to navigate."
+      tabindex="0"
       onpointerdown={onStagePointerDown}
       onpointermove={onStagePointerMove}
       onpointerleave={onStagePointerLeave}
@@ -656,14 +680,18 @@
         <div
           class="stage-content {transitionClass()}"
           style:--transition-duration="{transitionDurationMs()}ms"
+          onanimationend={(event) => {
+            if (event.target === event.currentTarget) slideRect = slideRectFromStage(stageEl)
+          }}
         >
           <SlideCanvas
             slide={presenterState.currentSlide}
-            background={backgroundColor()}
+            background={presenterState.currentSlide.background ?? backgroundColor()}
             bodyFont={presenterState.bodyFont}
             headingFont={presenterState.headingFont}
             media={presenterState.media}
             slideSize={presenterState.slideSize}
+            scale={stageScale}
             highContrast={presenterState.highContrast}
             readonly
             activeBuildStep={activeBuildStep}
@@ -681,6 +709,7 @@
             headingFont={presenterState.headingFont}
             media={presenterState.media}
             slideSize={presenterState.slideSize}
+            scale={stageScale}
             highContrast={presenterState.highContrast}
             readonly
           />
@@ -726,12 +755,16 @@
 
     <div class="hud">
       <div class="tools">
-        <button class="tool" class:on={laserOn} onclick={toggleLaser} type="button" title="Laser pointer (L)">
+        <button class="tool" onclick={close} type="button" title="End presentation (Esc)">
+          End presentation
+        </button>
+        <button class="tool" class:on={laserOn} aria-pressed={laserOn} onclick={toggleLaser} type="button" title="Laser pointer (L)">
           Laser
         </button>
         <label class="color" title="Laser color">
           <input
             type="color"
+            aria-label="Laser color"
             value={laserColor()}
             onchange={(e) => persistSettings({ ...settings(), laserColor: e.currentTarget.value })}
           />
@@ -739,6 +772,7 @@
         <button
           class="tool"
           class:on={highlighterOn}
+          aria-pressed={highlighterOn}
           onclick={toggleHighlighter}
           type="button"
           title="Highlighter (H)"
@@ -748,6 +782,7 @@
         <label class="color" title="Highlighter color">
           <input
             type="color"
+            aria-label="Highlighter color"
             value={highlighterColor()}
             onchange={(e) =>
               persistSettings({ ...settings(), highlighterColor: e.currentTarget.value })}
@@ -756,6 +791,7 @@
         <button
           class="tool"
           class:on={rehearsing}
+          aria-pressed={rehearsing}
           onclick={(e) => {
             e.stopPropagation()
             if (rehearsing) {
@@ -772,6 +808,7 @@
         <button
           class="tool"
           class:on={useTimings}
+          aria-pressed={useTimings}
           disabled={rehearsing}
           onclick={(e) => {
             e.stopPropagation()
@@ -786,6 +823,8 @@
           <button
             class="tool"
             class:on={filterPanelOpen}
+            aria-expanded={filterPanelOpen}
+            bind:this={filterButtonEl}
             onclick={(e) => {
               e.stopPropagation()
               filterPanelOpen = !filterPanelOpen
@@ -882,17 +921,17 @@
         {/if}
       </div>
 
-      <div class="next">
+      <div class="next" bind:clientWidth={previewWidth}>
         {#if presenterState.nextSlide}
           <SlideCanvas
             slide={presenterState.nextSlide}
-            background={backgroundColor()}
+            background={presenterState.nextSlide.background ?? backgroundColor()}
             bodyFont={presenterState.bodyFont}
             headingFont={presenterState.headingFont}
             media={presenterState.media}
             slideSize={presenterState.slideSize}
             highContrast={presenterState.highContrast}
-            scale={0.25}
+            scale={previewScale}
             readonly
           />
         {:else}
@@ -901,7 +940,7 @@
       </div>
 
       <div class="info">
-        <span class="counter">{presenterState.slideNumber} / {presenterState.total}</span>
+        <span class="counter" role="status" aria-live="polite">Slide {presenterState.slideNumber} of {presenterState.total}</span>
         <span class="timer">{formatTime(elapsed)}</span>
       </div>
 
@@ -923,28 +962,30 @@
         </div>
       {/if}
 
-      <div class="notes" aria-label="Speaker notes">
+      <section class="notes" aria-label="Speaker notes">
         {presenterState.notes || 'No notes'}
-      </div>
+      </section>
     </div>
   {/if}
-</div>
+</main>
 
 <style>
-  :global(body) {
-    margin: 0;
+  .presenter {
+    /* Keep the editor's global body colors out of the dark notes panel. */
     background: #111;
     color: #fff;
     font-family: system-ui, sans-serif;
-  }
-  .presenter {
     display: flex;
+    box-sizing: border-box;
     height: 100vh;
     padding: 1rem;
     gap: 1rem;
   }
   .stage {
     flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: clip;
     position: relative;
     display: flex;
     align-items: center;
@@ -956,7 +997,8 @@
     cursor: crosshair;
   }
   .hud {
-    width: 320px;
+    flex: 0 0 min(320px, 40%);
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 1rem;
@@ -1060,8 +1102,9 @@
     flex: 0 0 auto;
   }
   .end {
-    width: 320px;
-    height: 180px;
+    box-sizing: border-box;
+    width: 100%;
+    aspect-ratio: 16 / 9;
     display: flex;
     align-items: center;
     justify-content: center;

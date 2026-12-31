@@ -763,6 +763,70 @@ fn inserted_charts_keep_distinct_parts_after_save_and_edit() {
 }
 
 #[test]
+fn literal_chart_data_and_axes_survive_native_save_and_edit() {
+    for chart_type in [
+        ChartType::Bar,
+        ChartType::Column,
+        ChartType::Line,
+        ChartType::Area,
+        ChartType::Pie,
+        ChartType::Scatter,
+    ] {
+        let data = if chart_type == ChartType::Scatter {
+            ChartData::XY {
+                series: vec![slides_core::XYSeries {
+                    name: "Series & names".into(),
+                    points: vec![slides_core::XYPoint::new(-1.5, 6.5)],
+                }],
+            }
+        } else {
+            ChartData::Category {
+                categories: vec!["North < West".into()],
+                series: vec![slides_core::CategorySeries {
+                    name: "Series & names".into(),
+                    values: vec![6.5],
+                }],
+            }
+        };
+        let mut session = load(&crate::create_blank_pptx()).unwrap();
+        let slide_id = session.deck().slides[0].id.clone();
+        let chart = ChartShape::new(Transform::default(), chart_type, data.clone(), None).unwrap();
+        session
+            .execute(Box::new(AddChart::new(slide_id.clone(), chart)))
+            .unwrap();
+        let bytes = save(&session).unwrap();
+        let xml = String::from_utf8(entry_bytes(&bytes, "ppt/charts/chart1.xml")).unwrap();
+        assert!(xml.contains("<c:numLit><c:formatCode>General</c:formatCode>"));
+        assert!(!xml.contains("<c:numRef>") && !xml.contains('\\'));
+        assert_eq!(
+            xml.matches("<c:axId ").count(),
+            if chart_type == ChartType::Pie { 0 } else { 4 }
+        );
+        let mut session = load(&bytes).unwrap();
+        assert_eq!(chart_at(&session, 0).chart_type, chart_type);
+        assert_eq!(chart_at(&session, 0).data, data);
+
+        let mut edited = data;
+        match &mut edited {
+            ChartData::Category { categories, series } => {
+                categories[0] = "South > East".into();
+                series[0].name = "Edited & series".into();
+                series[0].values[0] = 9.5;
+            }
+            ChartData::XY { series } => {
+                series[0].name = "Edited & series".into();
+                series[0].points[0] = slides_core::XYPoint::new(3.0, 9.5);
+            }
+        }
+        session
+            .execute(Box::new(SetChartData::new(slide_id, 0, edited.clone())))
+            .unwrap();
+        let reloaded = load(&save(&session).unwrap()).unwrap();
+        assert_eq!(chart_at(&reloaded, 0).data, edited);
+    }
+}
+
+#[test]
 fn adding_chart_with_duplicate_shape_id_is_rejected() {
     let mut session = load(&build_chart_pptx(&sample_bar_chart_xml())).unwrap();
     let slide_id = session.deck().slides[0].id.clone();

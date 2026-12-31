@@ -14,6 +14,8 @@
   interface Props {
     /** Slide data to preview. */
     slide: SlideSnapshot
+    /** One-based position in the deck. */
+    slideNumber: number
     /** Signature of every deck-wide input used by the backend renderer. */
     deckRenderKey: string
     /** Aspect ratio for the thumbnail frame. */
@@ -24,7 +26,7 @@
     onClick: () => void
   }
 
-  let { slide, deckRenderKey, aspectRatio, selected, onClick }: Props = $props()
+  let { slide, slideNumber, deckRenderKey, aspectRatio, selected, onClick }: Props = $props()
 
   /** Rendered SVG markup from the backend, or null while loading. */
   let svg = $state<string | null>(null)
@@ -92,7 +94,8 @@
   class:selected
   onclick={onClick}
   type="button"
-  aria-label={`Slide ${slide.id}`}
+  aria-label={`Slide ${slideNumber}`}
+  aria-current={selected ? "true" : undefined}
   style:aspect-ratio={aspectRatio}
 >
   {#if svg}
@@ -112,6 +115,10 @@
     cursor: pointer;
     text-align: left;
     overflow: hidden;
+  }
+  .thumbnail:focus-visible {
+    outline: 3px solid #005fcc;
+    outline-offset: -3px;
   }
   .thumbnail.selected {
     border-color: #0070c0;

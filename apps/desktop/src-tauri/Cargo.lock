@@ -3139,12 +3139,14 @@ version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "dirs",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
  "slides-animation",
  "slides-core",
  "slides-media",
+ "slides-odp",
  "slides-pdf",
  "slides-pptx",
  "slides-render",
@@ -3162,6 +3164,17 @@ dependencies = [
  "image",
  "quick-xml 0.36.2",
  "thiserror 2.0.19",
+]
+
+[[package]]
+name = "slides-odp"
+version = "0.4.0"
+dependencies = [
+ "flate2",
+ "quick-xml 0.36.2",
+ "slides-core",
+ "thiserror 2.0.19",
+ "zip",
 ]
 
 [[package]]
@@ -3201,6 +3214,8 @@ dependencies = [
  "slides-chart",
  "slides-core",
  "twox-hash",
+ "unicode-segmentation",
+ "usvg",
 ]
 
 [[package]]

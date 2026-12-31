@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { confirmDocumentTransition, documentFileName } from './documentLifecycle.js'
+import { confirmDocumentTransition, documentFileName, saveWithConflictProtection } from './documentLifecycle.js'
 
 function actions({ dirty = true, choice = 'save', saved = true, flushError, saveError } = {}) {
   const calls = []
@@ -49,4 +49,33 @@ test('document names support native paths from all desktop platforms', () => {
   assert.equal(documentFileName('C:\\Lessons\\Week 1.pptx'), 'Week 1.pptx')
   assert.equal(documentFileName('/lessons/Week 1.pptx'), 'Week 1.pptx')
   assert.equal(documentFileName(null), 'Untitled presentation')
+})
+
+test('a cancelled conflict keeps the current document open during a transition', async () => {
+  const a = actions()
+  a.save = async () => Boolean(await saveWithConflictProtection('Lesson.pptx', async () => {
+    throw 'PPTX_SAVE_CONFLICT'
+  }, async () => null))
+  assert.equal(await confirmDocumentTransition(a), 'cancel')
+})
+
+test('a copy is checked again and becomes the saved document only on success', async () => {
+  const paths = []
+  const copies = ['Folder/alias.pptx', 'Folder/My lesson.pptx']
+  const saved = await saveWithConflictProtection('Folder/Lesson.PPTX', async (path) => {
+    paths.push(path)
+    if (path !== 'Folder/My lesson.pptx') throw 'PPTX_SAVE_CONFLICT'
+    return { path, isDirty: false }
+  }, async (suggestion) => {
+    assert.equal(suggestion, 'Folder/Lesson - Copy.pptx')
+    return copies.shift()
+  })
+  assert.deepEqual(paths, ['Folder/Lesson.PPTX', 'Folder/alias.pptx', 'Folder/My lesson.pptx'])
+  assert.deepEqual(saved, { path: 'Folder/My lesson.pptx', isDirty: false })
+})
+
+test('ordinary save failures are reported without offering a conflicting copy', async () => {
+  await assert.rejects(saveWithConflictProtection('Lesson.pptx', async () => {
+    throw new Error('disk full')
+  }, async () => assert.fail('unexpected conflict dialog')), /disk full/)
 })

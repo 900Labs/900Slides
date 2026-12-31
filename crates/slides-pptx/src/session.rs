@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::sync::Arc;
 
-use slides_core::{Command, CommandBus};
+use slides_core::{Command, CommandBus, CommandError, InsertSlide, Shape, Slide};
 
+use crate::duplicate::NativeDuplicate;
 use crate::error::Result;
 use crate::ledger::LossLedger;
 use crate::package::{ContentTypes, Rel};
@@ -30,13 +31,16 @@ pub struct Session {
     /// Deleted slide XML and relationship parts retained only for session undo.
     /// They are excluded from saved decks until that slide is restored.
     retained_slide_parts: HashMap<String, Arc<[u8]>>,
+    /// Native source parts for slide copies that have yet to be saved.
+    pending_duplicates: HashMap<String, NativeDuplicate>,
     /// Package relationships from `_rels/.rels`.
     pub(crate) package_rels: Vec<Rel>,
     /// Parsed `[Content_Types].xml`.
     pub(crate) content_types: ContentTypes,
     /// Map of slide id to original part path.
     pub(crate) slide_paths: HashMap<String, String>,
-    /// Stable model shape IDs mapped to schema-valid numeric OOXML IDs.
+    /// Stable model shape IDs mapped to IDs read from the package or generated
+    /// by the loader for opaque shapes without a nonvisual ID.
     pub(crate) shape_package_ids: HashMap<String, HashMap<String, String>>,
     /// For each slide (keyed by id), a map from a media content key (into
     /// `deck.media`) to the OOXML relationship id that resolves it. Used by the
@@ -47,6 +51,7 @@ pub struct Session {
     pub(crate) manifest_path: String,
     /// Existing manifest relationship id, if any.
     pub(crate) manifest_rel_id: Option<String>,
+    pub(crate) original_notes: HashMap<String, crate::notes::NoteState>,
     /// Slide ids that have been edited and need regeneration on save.
     pub(crate) dirty_slides: HashSet<String>,
     /// For each slide (keyed by id), a map from stable shape id to the chart
@@ -65,6 +70,39 @@ pub struct Session {
 }
 
 impl Session {
+    /// Starts a native editing session for a deck converted from another format.
+    /// The caller must omit any opaque shapes containing foreign XML.
+    pub fn from_converted_deck(mut deck: Deck, loss_ledger: LossLedger) -> Result<Self> {
+        let first = deck.slides.first().ok_or_else(|| {
+            crate::error::Error::Save("a converted presentation must contain a slide".into())
+        })?;
+        let mut session = crate::load(&crate::create_blank_pptx())?;
+        // Use the blank package's slide as the first converted slide. Its
+        // layout relationship supplies an OOXML layout for the other slides.
+        let seed_path = session
+            .slide_paths
+            .values()
+            .next()
+            .cloned()
+            .ok_or_else(|| {
+                crate::error::Error::Save("the blank presentation has no slide part".into())
+            })?;
+        session.slide_paths = HashMap::from([(first.id.clone(), seed_path)]);
+        if deck.theme.background != slides_core::Color::white() {
+            for slide in &mut deck.slides {
+                slide.background.get_or_insert(deck.theme.background);
+            }
+        }
+        session.dirty_slides = deck.slides.iter().map(|slide| slide.id.clone()).collect();
+        session.deck = deck;
+        session.loss_ledger = loss_ledger;
+        // Materialize the native backing before any edit can delete or
+        // duplicate a slide. Conversion failures then leave the editor intact.
+        let bytes = crate::save(&session)?;
+        session.commit_save(bytes)?;
+        Ok(session)
+    }
+
     /// Creates a new session from its components.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -83,9 +121,15 @@ impl Session {
             .find(|r| r.rel_type == crate::package::REL_TYPE_MANIFEST)
             .map(|r| r.id.clone());
         Self {
+            original_notes: deck
+                .slides
+                .iter()
+                .map(|slide| (slide.id.clone(), slide.into()))
+                .collect(),
             deck,
             original_bytes,
             retained_slide_parts: HashMap::new(),
+            pending_duplicates: HashMap::new(),
             package_rels,
             content_types,
             slide_paths,
@@ -137,9 +181,15 @@ impl Session {
             })
             .collect();
         Self {
+            original_notes: deck
+                .slides
+                .iter()
+                .map(|slide| (slide.id.clone(), slide.into()))
+                .collect(),
             deck,
             original_bytes,
             retained_slide_parts: HashMap::new(),
+            pending_duplicates: HashMap::new(),
             package_rels,
             content_types,
             slide_paths,
@@ -183,6 +233,132 @@ impl Session {
     /// Returns the set of dirty slide ids.
     pub fn dirty_slides(&self) -> &HashSet<String> {
         &self.dirty_slides
+    }
+
+    /// Inserts an independent copy immediately after the source slide and
+    /// returns its ID. Shared deck resources remain available to both slides.
+    pub fn duplicate_slide(&mut self, source_id: &str) -> Result<String> {
+        let index = self
+            .deck
+            .slides
+            .iter()
+            .position(|slide| slide.id == source_id)
+            .ok_or(CommandError::InvalidCommand)?;
+        let source = &self.deck.slides[index];
+        let mut copy = source.duplicate();
+        let copy_id = copy.id.clone();
+        let Some(source_path) = self.slide_paths.get(source_id) else {
+            self.execute(Box::new(InsertSlide::new(index + 1, copy)))?;
+            return Ok(copy_id);
+        };
+        let mut native = self.prepare_native_duplicate(source_path, &copy_id)?;
+        let copy_path = native.paths[source_path].clone();
+        for shape in &mut copy.shapes {
+            if let Shape::Passthrough(object) = shape {
+                object.source_part.clone_from(&copy_path);
+            }
+        }
+
+        let mut shape_ids = HashMap::new();
+        let mut chart_parts = HashMap::new();
+        for (original, copied) in source.shapes.iter().zip(&copy.shapes) {
+            let package_id = self
+                .shape_package_ids
+                .get(source_id)
+                .and_then(|ids| ids.get(original.id()))
+                .map_or_else(|| original.id(), String::as_str);
+            if package_id.parse::<u32>().is_ok_and(|id| id > 0)
+                || crate::load::is_positional_shape_id(package_id)
+            {
+                shape_ids.insert(copied.id().to_string(), package_id.to_string());
+            }
+            if let Some(path) = self
+                .chart_source_parts
+                .get(source_id)
+                .and_then(|paths| paths.get(original.id()))
+                .and_then(|path| native.paths.get(path))
+            {
+                chart_parts.insert(copied.id().to_string(), path.clone());
+            }
+        }
+        if (!self.dirty_slides.contains(source_id) || self.has_unchanged_native_copy(source))
+            && shape_ids.len() == copy.shapes.len()
+        {
+            native.clean_slide = Some(copy.clone());
+        }
+        let notes = self.original_notes.get(source_id).cloned();
+        let media_rids = self.slide_media_rids.get(source_id).cloned();
+        let chart_rids = self
+            .slide_chart_rids
+            .get(source_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|(source, id)| Some((native.paths.get(source)?.clone(), id.clone())))
+            .collect();
+
+        self.execute(Box::new(InsertSlide::new(index + 1, copy)))?;
+        self.slide_paths.insert(copy_id.clone(), copy_path);
+        self.shape_package_ids.insert(copy_id.clone(), shape_ids);
+        if let Some(notes) = notes {
+            self.original_notes.insert(copy_id.clone(), notes);
+        }
+        if let Some(rids) = media_rids {
+            self.slide_media_rids.insert(copy_id.clone(), rids);
+        }
+        for path in chart_parts.values() {
+            self.original_chart_bytes
+                .insert(path.clone(), native.parts[path].clone());
+        }
+        self.chart_source_parts.insert(copy_id.clone(), chart_parts);
+        self.slide_chart_rids.insert(copy_id.clone(), chart_rids);
+        self.pending_duplicates.insert(copy_id.clone(), native);
+        Ok(copy_id)
+    }
+
+    fn prepare_native_duplicate(
+        &self,
+        source_path: &str,
+        copy_id: &str,
+    ) -> Result<NativeDuplicate> {
+        let source = self.source_bytes_for_save()?;
+        let mut archive = crate::load::open_and_validate(&source)?;
+        NativeDuplicate::from_source(
+            &mut archive,
+            &self.source_content_types(),
+            source_path,
+            copy_id,
+        )
+    }
+
+    /// The original slide XML can be preserved exactly when only identities
+    /// and relationship targets changed. Those are written outside the slide XML.
+    pub(crate) fn has_unchanged_native_copy(&self, slide: &Slide) -> bool {
+        self.pending_duplicates
+            .get(&slide.id)
+            .and_then(|copy| copy.clean_slide.as_ref())
+            == Some(slide)
+    }
+
+    pub(crate) fn has_pending_duplicates(&self) -> bool {
+        self.deck
+            .slides
+            .iter()
+            .any(|slide| self.pending_duplicates.contains_key(&slide.id))
+    }
+
+    pub(crate) fn source_content_types(&self) -> ContentTypes {
+        let mut content_types = self.content_types.clone();
+        for copy in self
+            .deck
+            .slides
+            .iter()
+            .filter_map(|slide| self.pending_duplicates.get(&slide.id))
+        {
+            content_types
+                .overrides
+                .extend(copy.content_types.overrides.clone());
+        }
+        content_types
     }
 
     /// Applies a command transactionally and tracks dirty slides. Chart content
@@ -271,6 +447,10 @@ impl Session {
         let mut retained_ids = self.command_bus.history_slide_ids();
         retained_ids.extend(self.deck.slides.iter().map(|slide| slide.id.clone()));
         self.slide_paths.retain(|id, _| retained_ids.contains(id));
+        self.pending_duplicates
+            .retain(|id, _| retained_ids.contains(id));
+        self.original_notes
+            .retain(|id, _| retained_ids.contains(id));
         self.shape_package_ids
             .retain(|id, _| retained_ids.contains(id));
         self.slide_media_rids
@@ -300,10 +480,17 @@ impl Session {
     pub(crate) fn source_bytes_for_save(&self) -> Result<Cow<'_, [u8]>> {
         let mut restored = Vec::new();
         for slide in &self.deck.slides {
+            if let Some(copy) = self.pending_duplicates.get(&slide.id) {
+                restored.extend(
+                    copy.parts
+                        .iter()
+                        .map(|(part, bytes)| (part.as_str(), bytes.as_slice())),
+                );
+            }
             if let Some(path) = self.slide_paths.get(&slide.id) {
                 for part in [path.clone(), crate::load::rels_path_for(path)] {
-                    if let Some(bytes) = self.retained_slide_parts.get(&part) {
-                        restored.push((part, bytes));
+                    if let Some((part, bytes)) = self.retained_slide_parts.get_key_value(&part) {
+                        restored.push((part.as_str(), bytes.as_ref()));
                     }
                 }
             }
@@ -319,7 +506,7 @@ impl Session {
             writer.raw_copy_file(archive.by_index(index)?)?;
         }
         for (part, bytes) in restored {
-            if !existing.contains(&part) {
+            if !existing.contains(part) {
                 writer.start_file(
                     part,
                     zip::write::FileOptions::<()>::default()
@@ -368,13 +555,21 @@ impl Session {
             }
         }
         let mut slide_paths = self.slide_paths.clone();
+        let mut original_notes = self.original_notes.clone();
         let mut shape_package_ids = self.shape_package_ids.clone();
         let mut slide_media_rids = self.slide_media_rids.clone();
         // Deleted chart parts are preserved in the package. Keep their stable
         // associations so undo after a save can restore the original XML.
+        let chart_part_available = |part: &String| {
+            saved_part_paths.contains(part)
+                || self
+                    .pending_duplicates
+                    .values()
+                    .any(|copy| copy.parts.contains_key(part))
+        };
         let mut chart_source_parts = self.chart_source_parts.clone();
         for parts in chart_source_parts.values_mut() {
-            parts.retain(|_, part| saved_part_paths.contains(part));
+            parts.retain(|_, part| chart_part_available(part));
         }
         let mut slide_chart_rids = self.slide_chart_rids.clone();
 
@@ -386,6 +581,7 @@ impl Session {
                 )
             })?;
             slide_paths.insert(current.id.clone(), path.clone());
+            original_notes.insert(current.id.clone(), current.into());
             if let Some(ids) = loaded.shape_package_ids.get(&reloaded.id) {
                 shape_package_ids.insert(current.id.clone(), ids.clone());
             }
@@ -412,11 +608,12 @@ impl Session {
         self.package_rels = loaded.package_rels;
         self.content_types = content_types;
         self.slide_paths = slide_paths;
+        self.original_notes = original_notes;
         self.shape_package_ids = shape_package_ids;
         self.slide_media_rids = slide_media_rids;
         self.chart_source_parts = chart_source_parts;
         self.original_chart_bytes
-            .retain(|part, _| saved_part_paths.contains(part));
+            .retain(|part, _| chart_part_available(part));
         self.original_chart_bytes
             .extend(loaded.original_chart_bytes);
         self.slide_chart_rids = slide_chart_rids;
@@ -430,6 +627,8 @@ impl Session {
             .map(|rel| rel.id.clone());
         self.original_bytes = new_bytes;
         self.retained_slide_parts = retained_slide_parts;
+        self.pending_duplicates
+            .retain(|id, _| self.deck.slide(id).is_none());
         self.dirty_slides.clear();
         self.prune_retained_sources();
         Ok(())

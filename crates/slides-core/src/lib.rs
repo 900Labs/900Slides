@@ -445,6 +445,10 @@ pub struct Slide {
     pub notes: String,
     /// Shapes placed on this slide.
     pub shapes: Vec<Shape>,
+    /// Opaque background resolved from the native slide, layout, or master.
+    /// Defaults to the deck theme when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Color>,
     /// Per-slide build-in animation sequence, if any. Defaults to `None`
     /// (`#[serde(default)]`) so decks serialized before this field existed
     /// deserialize unchanged — a non-breaking, additive change.
@@ -476,6 +480,40 @@ pub struct Slide {
     /// recorded. Used by the presenter's auto-advance mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rehearsed_duration_ms: Option<u32>,
+}
+
+impl Slide {
+    /// Copies this slide and gives the copy and each of its shapes a fresh
+    /// editor identity. Build steps keep their targets because shape order is
+    /// unchanged.
+    pub fn duplicate(&self) -> Self {
+        let mut copy = self.clone();
+        copy.id = Uuid::new_v4().to_string();
+        for shape in &mut copy.shapes {
+            shape.set_id(Shape::generate_id());
+        }
+        copy
+    }
+
+    /// Returns speaker notes as plain text, including edits made in rich mode.
+    pub fn speaker_notes_text(&self) -> String {
+        self.rich_notes.as_ref().map_or_else(
+            || self.notes.clone(),
+            |paragraphs| {
+                paragraphs
+                    .iter()
+                    .map(|paragraph| {
+                        paragraph
+                            .runs
+                            .iter()
+                            .map(|run| run.text.as_str())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+        )
+    }
 }
 
 /// A shape or content object placed on a slide.
@@ -760,6 +798,9 @@ pub struct TableCell {
     /// Plain text content of the cell.
     #[serde(default)]
     pub text: String,
+    /// Formatted content, when present and synchronized with the plain text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rich_text: Option<Vec<Paragraph>>,
     /// Cell fill, or `None` to inherit the table default.
     #[serde(default)]
     pub fill: Option<Fill>,
@@ -769,6 +810,172 @@ pub struct TableCell {
     /// Horizontal alignment of the cell text.
     #[serde(default)]
     pub align: CellAlign,
+}
+
+impl TableCell {
+    /// Returns the formatted paragraphs if they match the cell's plain text.
+    pub fn rich_paragraphs(&self) -> Option<&[Paragraph]> {
+        let paragraphs = self.rich_text.as_deref()?;
+        let mut remaining = self.text.as_str();
+        for (index, paragraph) in paragraphs.iter().enumerate() {
+            if index != 0 {
+                remaining = remaining.strip_prefix('\n')?;
+            }
+            for run in &paragraph.runs {
+                remaining = remaining.strip_prefix(&run.text)?;
+            }
+        }
+        remaining.is_empty().then_some(paragraphs)
+    }
+
+    /// Replaces the formatted paragraphs and synchronizes their plain text.
+    pub fn set_rich_text(&mut self, paragraphs: Vec<Paragraph>) {
+        self.text = cell_plain_text(&paragraphs);
+        if let Some(first) = paragraphs.first() {
+            self.align = first.style.alignment.into();
+        }
+        self.rich_text = Some(paragraphs);
+    }
+
+    fn set_plain_text(&mut self, text: &str) {
+        if self.text == text {
+            return;
+        }
+        let edited = self
+            .rich_paragraphs()
+            .map(|paragraphs| edit_cell_paragraphs(paragraphs, &self.text, text));
+        if let Some(paragraphs) = edited {
+            self.set_rich_text(paragraphs);
+        } else {
+            self.rich_text = None;
+            self.text = text.to_owned();
+        }
+    }
+}
+
+fn cell_plain_text(paragraphs: &[Paragraph]) -> String {
+    let mut text = String::new();
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        if index != 0 {
+            text.push('\n');
+        }
+        for run in &paragraph.runs {
+            text.push_str(&run.text);
+        }
+    }
+    text
+}
+
+// Keep the unchanged prefix and suffix of a plain edit in their original runs.
+// Compare Unicode scalar values so edit boundaries are valid UTF-8 offsets.
+fn edit_cell_paragraphs(paragraphs: &[Paragraph], old: &str, new: &str) -> Vec<Paragraph> {
+    let prefix = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(left, right)| left == right)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum::<usize>();
+    let suffix = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(|(left, right)| left == right)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum::<usize>();
+    let old_end = old.len() - suffix;
+    let mut replacement = new[prefix..new.len() - suffix].split('\n');
+    let default_paragraph = Paragraph::default();
+    let paragraphs = if paragraphs.is_empty() {
+        std::slice::from_ref(&default_paragraph)
+    } else {
+        paragraphs
+    };
+    let (start, start_byte) = cell_paragraph_at(paragraphs, prefix);
+    let (end, end_byte) = cell_paragraph_at(paragraphs, old_end);
+    let source = &paragraphs[start];
+    let mut offset = 0;
+    let style_byte = if prefix == old_end {
+        start_byte.saturating_sub(1)
+    } else {
+        start_byte
+    };
+    let mut run_style = source
+        .runs
+        .iter()
+        .find(|run| {
+            offset += run.text.len();
+            offset > style_byte
+        })
+        .or_else(|| source.runs.last())
+        .cloned()
+        .unwrap_or_default();
+    run_style.text.clear();
+
+    let mut edited = paragraphs[..start].to_vec();
+    let mut paragraph = Paragraph {
+        runs: slice_cell_runs(&source.runs, 0, start_byte),
+        list_style: source.list_style,
+        style: source.style.clone(),
+    };
+    let first = replacement.next().unwrap_or_default();
+    if !first.is_empty() {
+        paragraph.runs.push(Run {
+            text: first.to_owned(),
+            ..run_style.clone()
+        });
+    }
+    for line in replacement {
+        edited.push(paragraph);
+        paragraph = Paragraph {
+            runs: Vec::new(),
+            list_style: source.list_style,
+            style: source.style.clone(),
+        };
+        if !line.is_empty() {
+            paragraph.runs.push(Run {
+                text: line.to_owned(),
+                ..run_style.clone()
+            });
+        }
+    }
+    if end != start && suffix != 0 && paragraph.runs.is_empty() {
+        paragraph.list_style = paragraphs[end].list_style;
+        paragraph.style = paragraphs[end].style.clone();
+    }
+    paragraph
+        .runs
+        .extend(slice_cell_runs(&paragraphs[end].runs, end_byte, usize::MAX));
+    edited.push(paragraph);
+    edited.extend_from_slice(&paragraphs[end + 1..]);
+    edited
+}
+
+fn cell_paragraph_at(paragraphs: &[Paragraph], mut offset: usize) -> (usize, usize) {
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        let length: usize = paragraph.runs.iter().map(|run| run.text.len()).sum();
+        if offset <= length {
+            return (index, offset);
+        }
+        offset -= length + 1;
+    }
+    unreachable!("offset is within the synchronized cell text");
+}
+
+fn slice_cell_runs(runs: &[Run], start: usize, end: usize) -> Vec<Run> {
+    let mut offset = 0;
+    let mut sliced = Vec::new();
+    for run in runs {
+        let from = start.saturating_sub(offset);
+        let to = run.text.len().min(end.saturating_sub(offset));
+        if from < to {
+            sliced.push(Run {
+                text: run.text[from..to].to_owned(),
+                ..run.clone()
+            });
+        }
+        offset += run.text.len();
+    }
+    sliced
 }
 
 /// Horizontal alignment of cell text.
@@ -782,6 +989,26 @@ pub enum CellAlign {
     Center,
     /// Right-aligned text.
     Right,
+}
+
+impl From<ParagraphAlignment> for CellAlign {
+    fn from(alignment: ParagraphAlignment) -> Self {
+        match alignment {
+            ParagraphAlignment::Left => Self::Left,
+            ParagraphAlignment::Center => Self::Center,
+            ParagraphAlignment::Right => Self::Right,
+        }
+    }
+}
+
+impl From<CellAlign> for ParagraphAlignment {
+    fn from(alignment: CellAlign) -> Self {
+        match alignment {
+            CellAlign::Left => Self::Left,
+            CellAlign::Center => Self::Center,
+            CellAlign::Right => Self::Right,
+        }
+    }
 }
 
 /// The four borders of a cell (or the [`TableShape`] default).
@@ -1549,6 +1776,55 @@ pub enum HeadingLevel {
     H6,
 }
 
+/// Horizontal alignment of a paragraph.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParagraphAlignment {
+    /// Align text to the left.
+    #[default]
+    Left,
+    /// Center text horizontally.
+    Center,
+    /// Align text to the right.
+    Right,
+}
+
+/// A paragraph distance. Preserve the unit so a relative distance continues
+/// to follow the text size after an edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParagraphSpacing {
+    /// Hundredths of a point.
+    Points(u32),
+    /// Thousandths of a percent of the natural line height (100000 = 100%).
+    Percent(u32),
+}
+
+/// Alignment of the text following a tab character at a paragraph tab stop.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabAlignment {
+    /// Start at the stop.
+    #[default]
+    Left,
+    /// Center the following text around the stop.
+    Center,
+    /// End at the stop.
+    Right,
+    /// Place the decimal separator at the stop.
+    Decimal,
+}
+
+/// A custom tab position relative to the paragraph origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabStop {
+    /// Signed offset in English Metric Units (12,700 per point).
+    pub position: i64,
+    /// How to place the following text relative to the stop.
+    #[serde(default)]
+    pub alignment: TabAlignment,
+}
+
 /// Style block applied to a paragraph.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParagraphStyle {
@@ -1569,6 +1845,24 @@ pub struct ParagraphStyle {
     /// Indentation level of the paragraph.
     #[serde(default)]
     pub indent_level: u32,
+    /// Horizontal alignment of the paragraph.
+    #[serde(default)]
+    pub alignment: ParagraphAlignment,
+    /// Explicit distance between lines, or the document default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_spacing: Option<ParagraphSpacing>,
+    /// Additional space before this paragraph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_before: Option<ParagraphSpacing>,
+    /// Additional space after this paragraph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_after: Option<ParagraphSpacing>,
+    /// Repeating tab interval in EMU, if specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_tab_size: Option<u32>,
+    /// An empty list explicitly clears inherited tab stops. None inherits them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_stops: Option<Vec<TabStop>>,
 }
 
 /// Vertical alignment of a run relative to the baseline.
@@ -3319,6 +3613,56 @@ impl Command for SetShapeStyle {
     }
 }
 
+/// Sets or clears an image's accessible description.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetImageAltText {
+    slide_id: String,
+    shape_index: usize,
+    alt_text: Option<String>,
+}
+
+impl SetImageAltText {
+    /// Creates an undoable image description update.
+    pub fn new(slide_id: impl Into<String>, shape_index: usize, alt_text: Option<String>) -> Self {
+        Self {
+            slide_id: slide_id.into(),
+            shape_index,
+            alt_text,
+        }
+    }
+}
+
+impl Command for SetImageAltText {
+    fn apply(&self, deck: &mut Deck) {
+        if let Some(Shape::Image(image)) = deck
+            .slide_mut(&self.slide_id)
+            .and_then(|s| s.shapes.get_mut(self.shape_index))
+        {
+            image.alt_text = self.alt_text.clone();
+        }
+    }
+    fn inverse(&self, deck: &Deck) -> Box<dyn Command> {
+        let prior = deck
+            .slide(&self.slide_id)
+            .and_then(|s| s.shapes.get(self.shape_index))
+            .and_then(|shape| match shape {
+                Shape::Image(image) => image.alt_text.clone(),
+                _ => None,
+            });
+        Box::new(Self::new(self.slide_id.clone(), self.shape_index, prior))
+    }
+    fn serialized_size(&self) -> usize {
+        serde_json::to_string(self).map_or(0, |s| s.len())
+    }
+    fn affected_slide_ids(&self) -> Vec<String> {
+        vec![self.slide_id.clone()]
+    }
+    fn validate(&self, deck: &Deck) -> bool {
+        self.alt_text.as_deref().is_none_or(|text| text.chars().all(|c| matches!(c, '\u{9}' | '\u{a}' | '\u{d}' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')))
+            && matches!(deck.slide(&self.slide_id).and_then(|s| s.shapes.get(self.shape_index)), Some(Shape::Image(_)))
+    }
+}
+
 /// Inserts a media entry (if the key is new) and appends an image shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InsertImage {
@@ -3505,7 +3849,7 @@ impl Command for AddTable {
     }
 }
 
-/// Sets the plain-text content of a single cell in a table shape.
+/// Sets the content of a single cell in a table shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetCellText {
     slide_id: String,
@@ -3513,6 +3857,10 @@ pub struct SetCellText {
     row: usize,
     col: usize,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rich_text: Option<Vec<Paragraph>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore_align: Option<CellAlign>,
 }
 
 impl SetCellText {
@@ -3530,6 +3878,22 @@ impl SetCellText {
             row,
             col,
             text: text.into(),
+            rich_text: None,
+            restore_align: None,
+        }
+    }
+
+    /// Creates a command that replaces the cell's formatted paragraphs.
+    pub fn rich(
+        slide_id: impl Into<String>,
+        shape_index: usize,
+        row: usize,
+        col: usize,
+        paragraphs: Vec<Paragraph>,
+    ) -> Self {
+        Self {
+            rich_text: Some(paragraphs),
+            ..Self::new(slide_id, shape_index, row, col, "")
         }
     }
 }
@@ -3546,7 +3910,15 @@ impl Command for SetCellText {
             return;
         };
         if let Some(cell) = table.cell_mut(self.row, self.col) {
-            cell.text = self.text.clone();
+            if let Some(align) = self.restore_align {
+                cell.text.clone_from(&self.text);
+                cell.rich_text.clone_from(&self.rich_text);
+                cell.align = align;
+            } else if let Some(paragraphs) = &self.rich_text {
+                cell.set_rich_text(paragraphs.clone());
+            } else {
+                cell.set_plain_text(&self.text);
+            }
         }
     }
 
@@ -3555,16 +3927,17 @@ impl Command for SetCellText {
             .slide(&self.slide_id)
             .and_then(|slide| slide.shapes.get(self.shape_index))
             .and_then(|shape| match shape {
-                Shape::Table(table) => table.cell(self.row, self.col).map(|cell| cell.text.clone()),
+                Shape::Table(table) => table.cell(self.row, self.col),
                 _ => None,
-            })
-            .unwrap_or_default();
+            });
         Box::new(Self {
             slide_id: self.slide_id.clone(),
             shape_index: self.shape_index,
             row: self.row,
             col: self.col,
-            text: prior,
+            text: prior.map_or_else(String::new, |cell| cell.text.clone()),
+            rich_text: prior.and_then(|cell| cell.rich_text.clone()),
+            restore_align: Some(prior.map_or(CellAlign::default(), |cell| cell.align)),
         })
     }
 
@@ -3605,6 +3978,8 @@ pub struct SetCellStyle {
     fill: Option<Option<Fill>>,
     borders: Option<Option<TableBorders>>,
     align: Option<CellAlign>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paragraph_alignments: Option<Vec<ParagraphAlignment>>,
 }
 
 impl SetCellStyle {
@@ -3618,6 +3993,7 @@ impl SetCellStyle {
             fill: None,
             borders: None,
             align: None,
+            paragraph_alignments: None,
         }
     }
 
@@ -3662,6 +4038,17 @@ impl Command for SetCellStyle {
         }
         if let Some(align) = self.align {
             cell.align = align;
+            if cell.rich_paragraphs().is_some() {
+                if let Some(paragraphs) = &mut cell.rich_text {
+                    for (index, paragraph) in paragraphs.iter_mut().enumerate() {
+                        paragraph.style.alignment = self
+                            .paragraph_alignments
+                            .as_ref()
+                            .and_then(|prior| prior.get(index).copied())
+                            .unwrap_or_else(|| align.into());
+                    }
+                }
+            }
         }
     }
 
@@ -3682,6 +4069,7 @@ impl Command for SetCellStyle {
             fill: None,
             borders: None,
             align: None,
+            paragraph_alignments: None,
         };
         if let Some(cell) = snapshot {
             if self.fill.is_some() {
@@ -3692,6 +4080,9 @@ impl Command for SetCellStyle {
             }
             if self.align.is_some() {
                 inverse.align = Some(cell.align);
+                inverse.paragraph_alignments = cell
+                    .rich_paragraphs()
+                    .map(|paragraphs| paragraphs.iter().map(|p| p.style.alignment).collect());
             }
         }
         Box::new(inverse)
@@ -5153,6 +5544,10 @@ impl Command for SetSlideSize {
         serde_json::to_string(self).map_or(0, |s| s.len())
     }
 
+    fn affects_slide_content(&self) -> bool {
+        false
+    }
+
     fn validate(&self, _deck: &Deck) -> bool {
         true
     }
@@ -5198,12 +5593,13 @@ impl Command for SetSections {
 /// Sets or clears the rich-text speaker notes for a slide.
 ///
 /// When `rich_notes` is `Some`, the editor uses it; otherwise it uses the
-/// slide's plain [`Slide::notes`] field. Inverse snapshots the slide's prior
-/// `Option<Vec<Paragraph>>`.
+/// slide's plain [`Slide::notes`] field. Clearing formatting retains the text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetRichNotes {
     slide_id: String,
     rich_notes: Option<Vec<Paragraph>>,
+    #[serde(default)]
+    restored_plain_notes: Option<String>,
 }
 
 impl SetRichNotes {
@@ -5212,6 +5608,7 @@ impl SetRichNotes {
         Self {
             slide_id: slide_id.into(),
             rich_notes,
+            restored_plain_notes: None,
         }
     }
 }
@@ -5219,17 +5616,21 @@ impl SetRichNotes {
 impl Command for SetRichNotes {
     fn apply(&self, deck: &mut Deck) {
         if let Some(slide) = deck.slide_mut(&self.slide_id) {
+            if let Some(notes) = &self.restored_plain_notes {
+                slide.notes.clone_from(notes);
+            } else if self.rich_notes.is_none() && slide.rich_notes.is_some() {
+                slide.notes = slide.speaker_notes_text();
+            }
             slide.rich_notes = self.rich_notes.clone();
         }
     }
 
     fn inverse(&self, deck: &Deck) -> Box<dyn Command> {
-        let prior = deck
-            .slide(&self.slide_id)
-            .and_then(|slide| slide.rich_notes.clone());
+        let slide = deck.slide(&self.slide_id);
         Box::new(Self {
             slide_id: self.slide_id.clone(),
-            rich_notes: prior,
+            rich_notes: slide.and_then(|slide| slide.rich_notes.clone()),
+            restored_plain_notes: slide.map(|slide| slide.notes.clone()),
         })
     }
 
@@ -5239,6 +5640,10 @@ impl Command for SetRichNotes {
 
     fn affected_slide_ids(&self) -> Vec<String> {
         vec![self.slide_id.clone()]
+    }
+
+    fn affects_slide_content(&self) -> bool {
+        false
     }
 
     fn validate(&self, deck: &Deck) -> bool {
@@ -5917,6 +6322,7 @@ mod tests {
     fn deck_serializes_and_deserializes() {
         let mut deck = Deck::new();
         deck.slides.push(Slide {
+            background: None,
             id: "slide-1".to_string(),
             notes: "speaker note".to_string(),
             shapes: vec![Shape::TextBox(TextBox {
@@ -5948,6 +6354,7 @@ mod tests {
     fn command_bus_applies_and_undoes_edit_text() {
         let mut deck = Deck::new();
         deck.slides.push(Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: vec![Shape::TextBox(TextBox {
@@ -6114,6 +6521,7 @@ mod tests {
     fn command_bus_undo_then_redo_restores() {
         let mut deck = Deck::new();
         deck.slides.push(Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: vec![Shape::TextBox(TextBox {
@@ -6279,6 +6687,7 @@ mod tests {
     fn command_bus_rejects_oversized_transaction() {
         let mut deck = Deck::new();
         deck.slides.push(Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: vec![Shape::TextBox(TextBox {
@@ -6317,6 +6726,7 @@ mod tests {
     fn command_bus_rejects_invalid_edit_text() {
         let mut deck = Deck::new();
         deck.slides.push(Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: vec![Shape::TextBox(TextBox {
@@ -6352,6 +6762,7 @@ mod tests {
     fn edit_text_box_applies_and_undoes_preserving_formatting() {
         let mut deck = Deck::new();
         deck.slides.push(Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: vec![Shape::TextBox(TextBox {
@@ -6421,6 +6832,7 @@ mod tests {
 
     fn slide_with(id: &str, shapes: Vec<Shape>) -> Slide {
         Slide {
+            background: None,
             id: id.to_string(),
             notes: String::new(),
             shapes,
@@ -6933,6 +7345,41 @@ mod tests {
     }
 
     #[test]
+    fn image_description_updates_undo_and_redo() {
+        let mut deck = Deck::new();
+        deck.slides.push(slide_with(
+            "s1",
+            vec![Shape::Image(ImageShape {
+                id: String::new(),
+                transform: Transform::default(),
+                media_ref: "key".into(),
+                crop: None,
+                alt_text: Some("Old".into()),
+            })],
+        ));
+        let mut bus = CommandBus::default();
+        bus.apply(
+            Box::new(SetImageAltText::new("s1", 0, Some("New".into()))),
+            &mut deck,
+        )
+        .unwrap();
+        let description = |deck: &Deck| match &deck.slides[0].shapes[0] {
+            Shape::Image(image) => image.alt_text.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(description(&deck).as_deref(), Some("New"));
+        bus.undo(&mut deck);
+        assert_eq!(description(&deck).as_deref(), Some("Old"));
+        bus.redo(&mut deck);
+        assert_eq!(description(&deck).as_deref(), Some("New"));
+        bus.apply(Box::new(SetImageAltText::new("s1", 0, None)), &mut deck)
+            .unwrap();
+        assert_eq!(description(&deck), None);
+        bus.undo(&mut deck);
+        assert_eq!(description(&deck).as_deref(), Some("New"));
+    }
+
+    #[test]
     fn insert_image_applies_and_undoes_with_fresh_media() {
         let mut deck = Deck::new();
         deck.slides.push(slide_with("s1", Vec::new()));
@@ -7047,6 +7494,8 @@ mod tests {
                 code_block: true,
                 code_step_ranges: None,
                 indent_level: 2,
+                alignment: ParagraphAlignment::Center,
+                ..Default::default()
             },
         };
 
@@ -7056,9 +7505,28 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_alignment_defaults_for_old_data_and_uses_snake_case() {
+        let old: ParagraphStyle = serde_json::from_str(r#"{"indent_level":2}"#).unwrap();
+        assert_eq!(old.alignment, ParagraphAlignment::Left);
+        for (alignment, value) in [
+            (ParagraphAlignment::Left, "left"),
+            (ParagraphAlignment::Center, "center"),
+            (ParagraphAlignment::Right, "right"),
+        ] {
+            let json = serde_json::to_string(&alignment).unwrap();
+            assert_eq!(json, format!("\"{value}\""));
+            assert_eq!(
+                serde_json::from_str::<ParagraphAlignment>(&json).unwrap(),
+                alignment
+            );
+        }
+    }
+
+    #[test]
     fn old_deck_without_new_text_fields_deserializes() {
         let mut deck = Deck::new();
         deck.slides.push(Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: vec![Shape::TextBox(TextBox {
@@ -7177,6 +7645,7 @@ mod tests {
     fn set_run_style_applies_and_undoes_only_some_fields() {
         let mut deck = Deck::new();
         deck.slides.push(Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: vec![Shape::TextBox(TextBox {
@@ -7232,6 +7701,7 @@ mod tests {
     fn set_run_style_merge_preserves_untouched_flags() {
         let mut deck = Deck::new();
         deck.slides.push(Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: vec![Shape::TextBox(TextBox {
@@ -7270,6 +7740,7 @@ mod tests {
     fn set_run_style_validates_indices_and_shape_kind() {
         let mut deck = Deck::new();
         deck.slides.push(Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: vec![
@@ -7344,6 +7815,7 @@ mod tests {
         let frame = Rect::new(0.0, 0.0, 914_400.0, 685_800.0);
         let cell = |text: &str| TableCell {
             text: text.to_string(),
+            rich_text: None,
             fill: Some(Fill::Solid(Color::rgb(200, 200, 200))),
             borders: None,
             align: CellAlign::Left,
@@ -7581,6 +8053,202 @@ mod tests {
 
         assert!(bus.undo(&mut deck).is_some());
         assert_eq!(deck, original);
+    }
+
+    #[test]
+    fn table_cell_serde_keeps_legacy_text_and_ignores_stale_formatting() {
+        let mut cell: TableCell = serde_json::from_str(r#"{"text":"Legacy"}"#).unwrap();
+        assert_eq!(cell.text, "Legacy");
+        assert!(cell.rich_paragraphs().is_none());
+        assert!(serde_json::to_value(&cell)
+            .unwrap()
+            .get("rich_text")
+            .is_none());
+
+        cell.set_rich_text(vec![
+            Paragraph {
+                runs: vec![Run::new("Hej").bold(), Run::new(" 👋")],
+                ..Default::default()
+            },
+            Paragraph::default(),
+        ]);
+        assert_eq!(cell.text, "Hej 👋\n");
+        assert_eq!(cell.rich_paragraphs().unwrap().len(), 2);
+
+        let restored: TableCell =
+            serde_json::from_str(&serde_json::to_string(&cell).unwrap()).unwrap();
+        assert_eq!(restored, cell);
+        cell.text = "External update".to_owned();
+        assert!(cell.rich_paragraphs().is_none());
+    }
+
+    #[test]
+    fn cell_paragraph_spacing_and_tabs_survive_a_split_and_serialization() {
+        let legacy: ParagraphStyle = serde_json::from_str("{}").unwrap();
+        let cleared = ParagraphStyle {
+            line_spacing: Some(ParagraphSpacing::Percent(100_000)),
+            space_after: Some(ParagraphSpacing::Points(0)),
+            tab_stops: Some(vec![]),
+            ..Default::default()
+        };
+        let explicit = ParagraphStyle {
+            line_spacing: Some(ParagraphSpacing::Points(1350)),
+            space_before: Some(ParagraphSpacing::Percent(12_500)),
+            default_tab_size: Some(457_200),
+            tab_stops: Some(vec![
+                TabStop {
+                    position: 0,
+                    alignment: TabAlignment::Left,
+                },
+                TabStop {
+                    position: 609_600,
+                    alignment: TabAlignment::Decimal,
+                },
+            ]),
+            ..Default::default()
+        };
+        let mut cell = TableCell::default();
+        cell.set_rich_text(vec![
+            Paragraph {
+                style: explicit.clone(),
+                runs: vec![Run::new("x\t1.2y\t3.4")],
+                ..Default::default()
+            },
+            Paragraph {
+                style: cleared.clone(),
+                runs: vec![Run::new("last")],
+                ..Default::default()
+            },
+        ]);
+        cell.set_plain_text("x\t1.2\ny\t3.4\nlast");
+        let restored: TableCell =
+            serde_json::from_value(serde_json::to_value(&cell).unwrap()).unwrap();
+        let paragraphs = restored.rich_paragraphs().unwrap();
+        assert_eq!(paragraphs.len(), 3);
+        assert_eq!(paragraphs[0].style, explicit);
+        assert_eq!(paragraphs[1].style, explicit);
+        assert_eq!(paragraphs[2].style, cleared);
+        assert_eq!(legacy.tab_stops, None);
+        assert_eq!(legacy.line_spacing, None);
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("tab_stops")
+            .is_none());
+    }
+
+    #[test]
+    fn set_cell_text_preserves_styles_and_restores_exact_content() {
+        let mut deck = Deck::new();
+        deck.slides
+            .push(slide_with("s1", vec![Shape::Table(sample_table())]));
+        let original = deck.clone();
+        let mut bus = CommandBus::default();
+        let paragraphs = vec![
+            Paragraph {
+                runs: vec![Run::new("Aå").bold(), Run::new("語👋").italic()],
+                style: ParagraphStyle {
+                    alignment: ParagraphAlignment::Center,
+                    line_spacing: Some(ParagraphSpacing::Percent(125_000)),
+                    tab_stops: Some(vec![TabStop {
+                        position: 0,
+                        alignment: TabAlignment::Left,
+                    }]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Paragraph {
+                runs: vec![Run::new("Line two").underline()],
+                style: ParagraphStyle {
+                    alignment: ParagraphAlignment::Right,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        bus.apply(
+            Box::new(SetCellText::rich("s1", 0, 0, 0, paragraphs.clone())),
+            &mut deck,
+        )
+        .unwrap();
+        let rich_deck = deck.clone();
+
+        bus.apply(
+            Box::new(SetCellText::new("s1", 0, 0, 0, "Aä語👋\nLine two")),
+            &mut deck,
+        )
+        .unwrap();
+        let edited_deck = deck.clone();
+        let Shape::Table(table) = &deck.slides[0].shapes[0] else {
+            panic!("expected table");
+        };
+        let cell = table.cell(0, 0).unwrap();
+        let edited = cell.rich_paragraphs().unwrap();
+        assert_eq!(cell.align, CellAlign::Center);
+        assert_eq!(edited[0].style, paragraphs[0].style);
+        assert_eq!(edited[0].runs.last(), Some(&Run::new("語👋").italic()));
+        assert_eq!(
+            edited[0].runs[..edited[0].runs.len() - 1]
+                .iter()
+                .filter(|run| run.bold)
+                .map(|run| run.text.as_str())
+                .collect::<String>(),
+            "Aä"
+        );
+        assert_eq!(edited[1], paragraphs[1]);
+
+        assert!(bus.undo(&mut deck).is_some());
+        assert_eq!(deck, rich_deck);
+        assert!(bus.undo(&mut deck).is_some());
+        assert_eq!(deck, original);
+        assert!(bus.redo(&mut deck).is_some());
+        assert_eq!(deck, rich_deck);
+        assert!(bus.redo(&mut deck).is_some());
+        assert_eq!(deck, edited_deck);
+    }
+
+    #[test]
+    fn set_cell_style_alignment_restores_mixed_paragraph_alignment() {
+        let mut table = sample_table();
+        table.cell_mut(0, 0).unwrap().set_rich_text(vec![
+            Paragraph {
+                runs: vec![Run::new("First")],
+                ..Default::default()
+            },
+            Paragraph {
+                runs: vec![Run::new("Second")],
+                style: ParagraphStyle {
+                    alignment: ParagraphAlignment::Center,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+        let mut deck = Deck::new();
+        deck.slides
+            .push(slide_with("s1", vec![Shape::Table(table)]));
+        let original = deck.clone();
+        let mut bus = CommandBus::default();
+        bus.apply(
+            Box::new(SetCellStyle::new("s1", 0, 0, 0).align(CellAlign::Right)),
+            &mut deck,
+        )
+        .unwrap();
+        let aligned = deck.clone();
+        let Shape::Table(table) = &deck.slides[0].shapes[0] else {
+            panic!("expected table");
+        };
+        let cell = table.cell(0, 0).unwrap();
+        assert_eq!(cell.align, CellAlign::Right);
+        assert!(cell
+            .rich_paragraphs()
+            .unwrap()
+            .iter()
+            .all(|p| p.style.alignment == ParagraphAlignment::Right));
+        assert!(bus.undo(&mut deck).is_some());
+        assert_eq!(deck, original);
+        assert!(bus.redo(&mut deck).is_some());
+        assert_eq!(deck, aligned);
     }
 
     #[test]
@@ -9912,6 +10580,7 @@ mod tests {
     #[test]
     fn transition_with_morph_round_trips() {
         let slide = Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: Vec::new(),
@@ -9934,6 +10603,7 @@ mod tests {
     fn old_deck_without_shape_ids_deserializes() {
         // A deck whose shapes carry stable ids.
         let slide = Slide {
+            background: None,
             id: "s1".to_string(),
             notes: String::new(),
             shapes: vec![

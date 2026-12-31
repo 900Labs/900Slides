@@ -23,3 +23,29 @@ test('keeps an unscaled slide surface inside a scaled layout footprint', () => {
   assert.equal(dimensions.footprintHeightPx, 396.00000000000006)
   assert.equal(dimensions.surfaceScale, 0.55)
 })
+
+test('fits the entire slide alongside the notes at the default Presenter window size', () => {
+  const stageWidth = 1100 - 320 - 2 * 16 - 16
+  const stageHeight = 700 - 2 * 16
+  const width = 12_192_000
+  const height = 6_858_000
+  const scale = fitCanvasScale(stageWidth, stageHeight, width, height, 0)
+  const slide = slideSurfaceDimensions(width, height, scale)
+
+  assert.equal(slide.footprintWidthPx, stageWidth)
+  assert.ok(slide.footprintHeightPx <= stageHeight)
+  assert.equal(slide.logicalWidthPx, 1280)
+})
+
+test('fits a tall audience slide within the smaller stage dimension', () => {
+  const stageWidth = 1000
+  const stageHeight = 600
+  const width = 6_858_000
+  const height = 12_192_000
+  const scale = fitCanvasScale(stageWidth, stageHeight, width, height, 0)
+  const slide = slideSurfaceDimensions(width, height, scale)
+
+  assert.ok(slide.footprintWidthPx <= stageWidth)
+  assert.equal(slide.footprintHeightPx, stageHeight)
+  assert.equal(slide.logicalHeightPx, 1280)
+})

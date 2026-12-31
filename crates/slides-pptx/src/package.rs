@@ -19,6 +19,9 @@ pub const REL_TYPE_SLIDE: &str =
 /// Relationship type for the slide layout applied to a slide.
 pub const REL_TYPE_SLIDE_LAYOUT: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout";
+/// Relationship type for the slide master applied to a layout.
+pub const REL_TYPE_SLIDE_MASTER: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster";
 /// Relationship type for notes slide parts.
 pub const REL_TYPE_NOTES_SLIDE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";

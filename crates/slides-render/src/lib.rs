@@ -2,25 +2,34 @@
 //!
 //! The renderer is pure: it takes immutable references to a slide, theme, and
 //! media store and produces an SVG string plus a stable hash. It performs no
-//! I/O, makes no network calls, and uses no global state, so the same inputs
-//! always produce byte-identical output (`PRODUCT_SPEC.md` §6.5).
+//! I/O or network calls and measures text with bundled fonts, so the same
+//! inputs always produce byte-identical output (`PRODUCT_SPEC.md` §6.5).
 //!
 //! SVG user units are EMU directly: the `viewBox` width and height are the
 //! slide dimensions in EMU, so all coordinates and sizes below are in EMU
 //! (`PRODUCT_SPEC.md` §7.3).
 
 use std::hash::Hasher;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use slides_core::{
     CellAlign, ChartShape, Color, DashStyle, Fill, GeometricShape, Geometry, HeadingLevel,
-    ImageShape, Layout, ListStyle, Master, MediaStore, Outline, Paragraph, PassthroughObject,
-    PlaceholderDef, Rect, Run, Shadow, Shape, Style, TableBorders, TableCell, TableShape, TextBox,
-    Theme, Transform, VerticalAlign,
+    ImageShape, Layout, ListStyle, Master, MediaStore, Outline, Paragraph, ParagraphAlignment,
+    PassthroughObject, PlaceholderDef, Rect, Run, Shadow, Shape, Style, TableBorders, TableCell,
+    TableShape, TextBox, Theme, Transform, VerticalAlign,
 };
+use unicode_segmentation::UnicodeSegmentation as _;
+use usvg::fontdb;
 
 /// Horizontal padding inside a text box, in EMU (0.1 inch).
 const TEXT_PADDING_EMU: f64 = 91_440.0;
+/// Table cell padding and automatic font size match the editor and ODP defaults.
+const TABLE_TEXT_PADDING_EMU: f64 = 38_100.0;
+const TABLE_TEXT_FONT_SIZE_EMU: f64 = 139_700.0;
+/// Gap between the list marker and the body text, in EMU.
+const LIST_MARKER_GAP_EMU: f64 = 57_150.0;
 /// Body font size, in EMU (18 pt = 18 * 12700).
 const TEXT_FONT_SIZE_EMU: f64 = 228_600.0;
 /// Constant estimated line height between paragraphs, in EMU (~0.4 inch).
@@ -61,6 +70,77 @@ const INTER_REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.ttf");
 const SOURCE_SERIF_REGULAR: &[u8] = include_bytes!("../fonts/SourceSerif4-Regular.ttf");
 /// Bundled SIL Open Font License monospace family.
 const JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../fonts/JetBrainsMono-Regular.ttf");
+const INTER_FAMILIES: &[&str] = &["Inter", "Calibri", "Helvetica", "Verdana", "Arial"];
+const SOURCE_SERIF_FAMILIES: &[&str] = &["Source Serif 4", "Georgia"];
+const JETBRAINS_MONO_FAMILIES: &[&str] = &["JetBrains Mono", "Courier New", "Consolas"];
+
+/// Bundled TrueType faces and their CSS family names, canonical name first.
+pub const BUNDLED_FONTS: &[(&[u8], &[&str])] = &[
+    (INTER_REGULAR, INTER_FAMILIES),
+    (SOURCE_SERIF_REGULAR, SOURCE_SERIF_FAMILIES),
+    (JETBRAINS_MONO_REGULAR, JETBRAINS_MONO_FAMILIES),
+];
+
+/// Bundled faces for raster export, including static bold, italic and bold italic.
+pub fn bundled_raster_fonts() -> impl Iterator<Item = (&'static [u8], &'static [&'static str])> {
+    const INTER_STYLES: [&[u8]; 3] = [
+        include_bytes!("../fonts/Inter-Bold.ttf"),
+        include_bytes!("../fonts/Inter-Italic.ttf"),
+        include_bytes!("../fonts/Inter-BoldItalic.ttf"),
+    ];
+    const SOURCE_SERIF_STYLES: [&[u8]; 3] = [
+        include_bytes!("../fonts/SourceSerif4-Bold.otf"),
+        include_bytes!("../fonts/SourceSerif4-It.otf"),
+        include_bytes!("../fonts/SourceSerif4-BoldIt.otf"),
+    ];
+    const JETBRAINS_MONO_STYLES: [&[u8]; 3] = [
+        include_bytes!("../fonts/JetBrainsMono-Bold.ttf"),
+        include_bytes!("../fonts/JetBrainsMono-Italic.ttf"),
+        include_bytes!("../fonts/JetBrainsMono-BoldItalic.ttf"),
+    ];
+    let styled = [
+        (INTER_STYLES, INTER_FAMILIES),
+        (SOURCE_SERIF_STYLES, SOURCE_SERIF_FAMILIES),
+        (JETBRAINS_MONO_STYLES, JETBRAINS_MONO_FAMILIES),
+    ];
+    // Keep the existing regular-face fallback order for unsupported glyphs.
+    BUNDLED_FONTS.iter().copied().chain(
+        styled
+            .into_iter()
+            .flat_map(|(faces, families)| faces.into_iter().map(move |data| (data, families))),
+    )
+}
+
+/// Shared database for measuring and rasterizing slide text without scanning
+/// system fonts. Each bundled face includes the family aliases used by decks.
+pub fn bundled_font_database() -> &'static Arc<fontdb::Database> {
+    static DATABASE: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
+    DATABASE.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        for (data, families) in bundled_raster_fonts() {
+            for id in db.load_font_source(fontdb::Source::Binary(Arc::new(data))) {
+                let Some(mut face) = db.face(id).cloned() else {
+                    continue;
+                };
+                let Some(&(_, language)) = face.families.first() else {
+                    continue;
+                };
+                for &family in families {
+                    if !face.families.iter().any(|(name, _)| name == family) {
+                        face.families.push((family.to_owned(), language));
+                    }
+                }
+                db.remove_face(id);
+                db.push_face_info(face);
+            }
+        }
+        db.set_sans_serif_family("Inter");
+        db.set_serif_family("Source Serif 4");
+        db.set_monospace_family("JetBrains Mono");
+        Arc::new(db)
+    })
+}
+
 /// MIME type used for embedded TrueType font data URIs.
 const FONT_TTF_MIME: &str = "font/ttf";
 /// Background color applied to code lines in the active step.
@@ -137,6 +217,34 @@ pub fn render_slide(
     media: &MediaStore,
     opts: &RenderOptions,
 ) -> RenderedSlide {
+    let options = usvg::Options {
+        font_family: "Inter".to_owned(),
+        fontdb: bundled_font_database().clone(),
+        ..Default::default()
+    };
+    render_slide_with_text_wrapping(slide, theme, media, opts, &|text| {
+        measure_text(text, &options)
+    })
+}
+
+/// Renders a slide with width-constrained text lines using a supplied measurer.
+/// `measure_text` measures a standalone SVG text element in EMU with the
+/// same fonts and layout engine used to draw the slide.
+pub fn render_slide_with_text_wrapping(
+    slide: &slides_core::Slide,
+    theme: &Theme,
+    media: &MediaStore,
+    opts: &RenderOptions,
+    measure_text: &dyn Fn(&str) -> f64,
+) -> RenderedSlide {
+    let slide_theme = slide
+        .background
+        .filter(|_| !theme.high_contrast)
+        .map(|background| Theme {
+            background,
+            ..theme.clone()
+        });
+    let theme = slide_theme.as_ref().unwrap_or(theme);
     let width = opts.width_emu;
     let height = opts.height_emu;
 
@@ -189,7 +297,25 @@ pub fn render_slide(
         let mut frag = String::new();
         match shape {
             Shape::TextBox(text_box) => {
-                render_text_box(text_box, theme, opts.code_active_step, &mut frag)
+                let frame = text_box.frame;
+                // Protect adjacent content when an indivisible glyph is wider
+                // than the box. Vertical overflow keeps the original policy.
+                let clip_id = format!("text-width-{shape_index}");
+                defs.push_str(&format!(
+                    "<clipPath id=\"{clip_id}\"><rect x=\"{}\" y=\"0\" width=\"{}\" height=\"{}\"/></clipPath>",
+                    fnum(frame.x), fnum(frame.width.max(0.0)), fnum(height),
+                ));
+                render_text_box(
+                    text_box,
+                    theme,
+                    opts.code_active_step,
+                    false,
+                    &TextWrapping {
+                        measure: measure_text,
+                        clip_id,
+                    },
+                    &mut frag,
+                );
             }
             Shape::Passthrough(object) => render_passthrough(object, &mut frag),
             Shape::Image(image) => render_image(image, media, &mut frag),
@@ -202,7 +328,14 @@ pub fn render_slide(
                 });
                 render_geometric(geometric, filter_id, &mut frag);
             }
-            Shape::Table(table) => render_table(table, theme, &mut frag),
+            Shape::Table(table) => render_table(
+                table,
+                theme,
+                shape_index,
+                measure_text,
+                &mut defs,
+                &mut frag,
+            ),
             Shape::Chart(chart) => render_chart(chart, &mut frag),
         }
 
@@ -272,7 +405,24 @@ pub fn render_slide(
     RenderedSlide { svg, hash }
 }
 
-use std::sync::OnceLock;
+/// Measures text advance and right-side ink overhang with the same shaping
+/// and fallback as the PNG and PDF rasterizer.
+fn measure_text(text: &str, options: &usvg::Options<'_>) -> f64 {
+    let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{text}</svg>");
+    usvg::Tree::from_str(&svg, options)
+        .ok()
+        .and_then(|tree| {
+            tree.root().children().iter().find_map(|node| match node {
+                usvg::Node::Text(text) => Some(f64::from(
+                    text.bounding_box()
+                        .right()
+                        .max(text.flattened().bounding_box().right()),
+                )),
+                _ => None,
+            })
+        })
+        .unwrap_or(0.0)
+}
 
 /// Cached base64-encoded font data, computed once and reused across all
 /// renders and aliases (avoids re-encoding ~2.3MB of fonts per export).
@@ -307,21 +457,11 @@ fn font_face_css(name: &str, data: &'static [u8]) -> String {
 /// `font-family` attributes resolve to the bundled families. Output is fully
 /// deterministic (fixed alias order, deterministic base64 encoding).
 fn embedded_font_styles() -> String {
-    // Sans family aliases -> bundled Inter.
-    const SANS_ALIASES: &[&str] = &["Inter", "Calibri", "Helvetica", "Verdana", "Arial"];
-    // Serif family aliases -> bundled Source Serif 4.
-    const SERIF_ALIASES: &[&str] = &["Source Serif 4", "Georgia"];
-    // Monospace family aliases -> bundled JetBrains Mono.
-    const MONO_ALIASES: &[&str] = &["JetBrains Mono", "Courier New", "Consolas"];
     let mut css = String::from("<style>");
-    for name in SANS_ALIASES {
-        css.push_str(&font_face_css(name, INTER_REGULAR));
-    }
-    for name in SERIF_ALIASES {
-        css.push_str(&font_face_css(name, SOURCE_SERIF_REGULAR));
-    }
-    for name in MONO_ALIASES {
-        css.push_str(&font_face_css(name, JETBRAINS_MONO_REGULAR));
+    for (data, families) in BUNDLED_FONTS {
+        for name in *families {
+            css.push_str(&font_face_css(name, data));
+        }
     }
     css.push_str("</style>");
     css
@@ -384,6 +524,76 @@ fn escape_xml(input: &str) -> String {
         }
     }
     out
+}
+
+/// Quote family names that cannot be parsed as CSS identifiers, retaining
+/// generic families and commas separating fallback families.
+fn escape_font_family(input: &str) -> String {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            escaped = true;
+        } else if Some(ch) == quote {
+            quote = None;
+        } else if quote.is_none() && (ch == '\'' || ch == '"') {
+            quote = Some(ch);
+        } else if quote.is_none() && ch == ',' {
+            parts.push(&input[start..index]);
+            start = index + 1;
+        }
+    }
+    parts.push(&input[start..]);
+    let value = parts
+        .into_iter()
+        .map(|part| {
+            let part = part.trim();
+            let quoted = part.starts_with('\'') || part.starts_with('"');
+            let valid = part.split_whitespace().all(|word| {
+                let mut chars = word.chars();
+                chars
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '-')
+                    && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            });
+            if quoted || valid || part.is_empty() {
+                part.to_owned()
+            } else if !part.contains('\'') {
+                format!("'{part}'")
+            } else {
+                format!("\"{}\"", part.replace('"', "\\\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    escape_xml(&value)
+}
+
+#[cfg(test)]
+mod font_family_serialization_tests {
+    use super::escape_font_family;
+
+    #[test]
+    fn quotes_invalid_family_names_but_preserves_fallbacks() {
+        assert_eq!(
+            escape_font_family("Wave 30 Missing Font, sans-serif"),
+            "&apos;Wave 30 Missing Font&apos;, sans-serif"
+        );
+        assert_eq!(
+            escape_font_family("'Family, 30', monospace"),
+            "&apos;Family, 30&apos;, monospace"
+        );
+        assert_eq!(
+            escape_font_family("Courier New, monospace"),
+            "Courier New, monospace"
+        );
+    }
 }
 
 /// Checks whether a URL is safe to emit as an SVG `href` attribute. Only
@@ -556,8 +766,19 @@ fn line_step_state(
     }
 }
 
-/// Renders a text box as a `<g>` containing one `<text>` per paragraph.
-fn render_text_box(text_box: &TextBox, theme: &Theme, code_active_step: usize, out: &mut String) {
+struct TextWrapping<'a> {
+    measure: &'a dyn Fn(&str) -> f64,
+    clip_id: String,
+}
+
+fn render_text_box(
+    text_box: &TextBox,
+    theme: &Theme,
+    code_active_step: usize,
+    compact_table: bool,
+    wrapping: &TextWrapping<'_>,
+    out: &mut String,
+) {
     let background = theme.background;
     let dark_background =
         (0.299 * background.r as f64 + 0.587 * background.g as f64 + 0.114 * background.b as f64)
@@ -568,26 +789,76 @@ fn render_text_box(text_box: &TextBox, theme: &Theme, code_active_step: usize, o
         "#202637"
     };
     out.push_str(&format!("<g fill=\"{foreground}\">"));
-    let base_x = text_box.frame.x + TEXT_PADDING_EMU;
+    let padding = if compact_table {
+        TABLE_TEXT_PADDING_EMU
+    } else {
+        TEXT_PADDING_EMU
+    };
+    let base_x = text_box.frame.x + padding;
     let mut baseline = text_box.frame.y;
+    let mut first_line = true;
+    let mut previous_descent = 0.0;
+    let mut list_number = 0;
     for (index, paragraph) in text_box.paragraphs.iter().enumerate() {
         let style = &paragraph.style;
         let logical_x = base_x + style.indent_level as f64 * INDENT_EMU;
-        let x = logical_x
+        let left = logical_x
             + if style.blockquote {
                 BLOCKQUOTE_INDENT_EMU
             } else {
                 0.0
             };
-        let largest_run = paragraph
-            .runs
-            .iter()
-            .filter_map(|run| run.font_size)
-            .filter(|size| size.is_finite() && *size > 0.0)
-            .fold(paragraph_font(paragraph, theme).1, f64::max);
-        let line_height = TEXT_LINE_HEIGHT_EMU.max(largest_run * 1.25);
-        baseline += line_height;
-        let y = baseline;
+        let right = text_box.frame.x + text_box.frame.width - padding;
+        let (anchor, alignment) = match style.alignment {
+            ParagraphAlignment::Left => ("start", 0.0),
+            ParagraphAlignment::Center => ("middle", 0.5),
+            ParagraphAlignment::Right => ("end", 1.0),
+        };
+        let default_size = if compact_table && paragraph.style.heading.is_none() {
+            TABLE_TEXT_FONT_SIZE_EMU
+        } else {
+            paragraph_font(paragraph, theme).1
+        };
+        let largest_run = if compact_table {
+            paragraph
+                .runs
+                .iter()
+                .map(|run| {
+                    run.font_size
+                        .filter(|size| size.is_finite() && *size > 0.0)
+                        .unwrap_or(default_size)
+                })
+                .fold(0.0_f64, f64::max)
+                .max(if paragraph.runs.is_empty() {
+                    default_size
+                } else {
+                    0.0
+                })
+        } else {
+            paragraph
+                .runs
+                .iter()
+                .filter_map(|run| run.font_size)
+                .filter(|size| size.is_finite() && *size > 0.0)
+                .fold(default_size, f64::max)
+        };
+        let default_line_height = if compact_table {
+            largest_run * 1.25
+        } else {
+            TEXT_LINE_HEIGHT_EMU.max(largest_run * 1.25)
+        };
+        let line_height = if compact_table {
+            style.line_spacing.map_or(default_line_height, |spacing| {
+                spacing_emu(spacing, default_line_height)
+            })
+        } else {
+            default_line_height
+        };
+        if compact_table {
+            baseline += style
+                .space_before
+                .map_or(0.0, |spacing| spacing_emu(spacing, largest_run));
+        }
 
         // Stepped-code highlighting applies only to code blocks carrying a
         // non-empty `code_step_ranges`; everything else renders normally so old
@@ -606,41 +877,393 @@ fn render_text_box(text_box: &TextBox, theme: &Theme, code_active_step: usize, o
         let highlight = matches!(step_state, CodeStepState::Active);
         let dim = matches!(step_state, CodeStepState::Dimmed);
 
+        let text = ParagraphText::new(paragraph, theme, compact_table);
+        let marker = list_marker(paragraph, &mut list_number);
+        let marker_space = marker.as_ref().map_or(0.0, |marker| {
+            let mut svg = String::new();
+            text.push_marker(marker, 0.0, 0.0, "start", &mut svg);
+            (wrapping.measure)(&svg) + LIST_MARKER_GAP_EMU
+        });
+        let text_left = left + marker_space;
+        let width = right - text_left;
+        let x = text_left + width * alignment;
+        let lines = if style.code_block {
+            std::iter::once(0..0).collect()
+        } else {
+            if width <= 0.0 {
+                // There is no drawable area after padding, indentation and marker.
+                baseline += line_height;
+                continue;
+            }
+            text.wrap(width, wrapping.measure, compact_table.then_some(style))
+        };
         if dim {
             out.push_str(&format!("<g opacity=\"{CODE_STEP_DIM_OPACITY}\">"));
+        } else if !style.code_block {
+            out.push_str(&format!("<g clip-path=\"url(#{})\">", wrapping.clip_id));
+        }
+        for (line, range) in lines.into_iter().enumerate() {
+            if compact_table {
+                // Split additional leading around the glyphs. The next paragraph
+                // starts after the previous line box, rather than adding its full
+                // line height to the preceding baseline.
+                let ascent = largest_run * 0.9 + (line_height - default_line_height) / 2.0;
+                baseline += if first_line {
+                    ascent
+                } else if line == 0 {
+                    previous_descent + ascent
+                } else {
+                    line_height
+                };
+                previous_descent = line_height - ascent;
+            } else {
+                baseline += line_height;
+            }
+            first_line = false;
+            if style.code_block {
+                render_code_block_background(
+                    text_box,
+                    logical_x,
+                    baseline,
+                    line_height,
+                    highlight,
+                    out,
+                );
+            }
+            if style.blockquote {
+                render_blockquote_border(logical_x, baseline, line_height, out);
+            }
+            let fields =
+                if compact_table && !style.code_block && text.content[range.clone()].contains('\t')
+                {
+                    Some(text.tab_fields(range.clone(), style, wrapping.measure))
+                } else {
+                    None
+                };
+            let extent = if let Some(fields) = &fields {
+                fields.last().map_or(0.0, |(field, field_x)| {
+                    field_x + text.line_width(field.clone(), wrapping.measure)
+                })
+            } else if alignment != 0.0 {
+                text.line_width(range.clone(), wrapping.measure)
+            } else {
+                0.0
+            };
+            let line_start = x - extent * alignment;
+            if let Some(marker) = marker.as_ref().filter(|_| line == 0) {
+                text.push_marker(
+                    marker,
+                    line_start - LIST_MARKER_GAP_EMU,
+                    baseline,
+                    "end",
+                    out,
+                );
+            }
+            if let Some(fields) = fields {
+                for (field, field_x) in fields {
+                    text.push_line(Some(field), line_start + field_x, baseline, "start", out);
+                }
+            } else {
+                text.push_line(
+                    (!style.code_block).then_some(range),
+                    x,
+                    baseline,
+                    anchor,
+                    out,
+                );
+            }
         }
 
-        if style.code_block {
-            render_code_block_background(text_box, logical_x, y, line_height, highlight, out);
-        }
-
-        if style.blockquote {
-            render_blockquote_border(logical_x, y, line_height, out);
-        }
-
-        let (font, font_size, font_weight, font_style) = paragraph_font(paragraph, theme);
-        let x = fnum(x);
-        let y = fnum(y);
-        let font_size = fnum(font_size);
-        let font = escape_xml(font);
-        out.push_str(&format!(
-            "<text x=\"{x}\" y=\"{y}\" font-family=\"{font}\" font-size=\"{font_size}\" font-weight=\"{font_weight}\" font-style=\"{font_style}\">"
-        ));
-
-        if !style.code_block {
-            push_list_marker(paragraph, index, out);
-        }
-
-        for run in &paragraph.runs {
-            push_run(run, out, theme.high_contrast);
-        }
-        out.push_str("</text>");
-
-        if dim {
+        if dim || !style.code_block {
             out.push_str("</g>");
+        }
+        if compact_table {
+            baseline += style
+                .space_after
+                .map_or(0.0, |spacing| spacing_emu(spacing, largest_run));
         }
     }
     out.push_str("</g>");
+}
+
+fn spacing_emu(spacing: slides_core::ParagraphSpacing, line_height: f64) -> f64 {
+    match spacing {
+        slides_core::ParagraphSpacing::Points(value) => f64::from(value) * 127.0,
+        slides_core::ParagraphSpacing::Percent(value) => line_height * f64::from(value) / 100_000.0,
+    }
+}
+
+struct ParagraphText<'a> {
+    paragraph: &'a Paragraph,
+    font_attributes: String,
+    high_contrast: bool,
+    content: String,
+    // A word can span several runs. Map byte ranges in the assembled text
+    // back to the original runs so each fragment keeps its formatting.
+    run_starts: Vec<usize>,
+}
+
+impl<'a> ParagraphText<'a> {
+    fn new(paragraph: &'a Paragraph, theme: &Theme, compact_table: bool) -> Self {
+        let (font, mut size, weight, style) = paragraph_font(paragraph, theme);
+        if compact_table && paragraph.style.heading.is_none() {
+            size = TABLE_TEXT_FONT_SIZE_EMU;
+        }
+        let font_attributes = format!(
+            "font-family=\"{}\" font-size=\"{}\" font-weight=\"{weight}\" font-style=\"{style}\"",
+            escape_font_family(font),
+            fnum(size),
+        );
+        let mut content = String::new();
+        let mut run_starts = Vec::new();
+        if !paragraph.style.code_block {
+            run_starts.reserve(paragraph.runs.len() + 1);
+            for run in &paragraph.runs {
+                run_starts.push(content.len());
+                content.push_str(&run.text);
+            }
+            run_starts.push(content.len());
+        }
+        Self {
+            paragraph,
+            font_attributes,
+            high_contrast: theme.high_contrast,
+            content,
+            run_starts,
+        }
+    }
+
+    fn push_text_start(
+        &self,
+        x: f64,
+        y: f64,
+        anchor: &str,
+        preserve_space: bool,
+        out: &mut String,
+    ) {
+        let space = if preserve_space {
+            " xml:space=\"preserve\""
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "<text x=\"{}\" y=\"{}\" text-anchor=\"{anchor}\" {}{space}>",
+            fnum(x),
+            fnum(y),
+            self.font_attributes,
+        ));
+    }
+
+    fn push_marker(&self, marker: &Run, x: f64, y: f64, anchor: &str, out: &mut String) {
+        self.push_text_start(x, y, anchor, false, out);
+        push_run(marker, out, self.high_contrast);
+        out.push_str("</text>");
+    }
+
+    fn push_line(
+        &self,
+        range: Option<Range<usize>>,
+        x: f64,
+        y: f64,
+        anchor: &str,
+        out: &mut String,
+    ) {
+        self.push_text_start(x, y, anchor, range.is_some(), out);
+        if let Some(range) = range {
+            let first_run = self
+                .run_starts
+                .partition_point(|&start| start <= range.start)
+                .saturating_sub(1);
+            for (i, run) in self.paragraph.runs.iter().enumerate().skip(first_run) {
+                let start = self.run_starts[i];
+                let end = self.run_starts[i + 1];
+                if start >= range.end {
+                    break;
+                }
+                let fragment =
+                    &run.text[range.start.max(start) - start..range.end.min(end) - start];
+                push_run_fragment(run, fragment, out, self.high_contrast);
+            }
+        } else {
+            for run in &self.paragraph.runs {
+                push_run(run, out, self.high_contrast);
+            }
+        }
+        out.push_str("</text>");
+    }
+
+    fn line_width(&self, range: Range<usize>, measure: &dyn Fn(&str) -> f64) -> f64 {
+        let mut svg = String::new();
+        self.push_line(Some(range), 0.0, 0.0, "start", &mut svg);
+        measure(&svg)
+    }
+
+    // Positions are relative to the paragraph's left edge. Each field retains
+    // its original byte range, so styling survives tabs that cross run boundaries.
+    fn tab_fields(
+        &self,
+        range: Range<usize>,
+        style: &slides_core::ParagraphStyle,
+        measure: &dyn Fn(&str) -> f64,
+    ) -> Vec<(Range<usize>, f64)> {
+        let mut fields = Vec::new();
+        let mut cursor = 0.0_f64;
+        let mut start = range.start;
+        let mut after_tab = false;
+        for end in self.content[range.clone()]
+            .match_indices('\t')
+            .map(|(i, _)| range.start + i)
+            .chain(std::iter::once(range.end))
+        {
+            let field = start..end;
+            let width = self.line_width(field.clone(), measure);
+            let x = if after_tab {
+                let custom = style
+                    .tab_stops
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|stop| stop.position >= 0 && (stop.position as f64) > cursor)
+                    .min_by_key(|stop| stop.position);
+                let (stop, alignment) = if let Some(stop) = custom {
+                    (stop.position as f64, stop.alignment)
+                } else {
+                    let interval =
+                        f64::from(style.default_tab_size.filter(|v| *v > 0).unwrap_or(457_200));
+                    (
+                        ((cursor / interval).floor() + 1.0) * interval,
+                        slides_core::TabAlignment::Left,
+                    )
+                };
+                let adjustment = match alignment {
+                    slides_core::TabAlignment::Left => 0.0,
+                    slides_core::TabAlignment::Center => width / 2.0,
+                    slides_core::TabAlignment::Right => width,
+                    slides_core::TabAlignment::Decimal => {
+                        let prefix_end = self.content[field.clone()]
+                            .find(['.', ','])
+                            .map_or(field.end, |i| field.start + i);
+                        self.line_width(field.start..prefix_end, measure)
+                    }
+                };
+                (stop - adjustment).max(cursor)
+            } else {
+                cursor
+            };
+            cursor = x + width;
+            fields.push((field, x));
+            start = end.saturating_add(1);
+            after_tab = true;
+        }
+        fields
+    }
+
+    fn wrap(
+        &self,
+        width: f64,
+        measure: &dyn Fn(&str) -> f64,
+        table_style: Option<&slides_core::ParagraphStyle>,
+    ) -> Vec<Range<usize>> {
+        let mut lines = Vec::new();
+        let mut offset = 0;
+        for hard_line in self.content.split_inclusive('\n') {
+            let text = hard_line.strip_suffix('\n').unwrap_or(hard_line);
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            let graphemes: Vec<usize> = text
+                .grapheme_indices(true)
+                .map(|(index, _)| index)
+                .chain(std::iter::once(text.len()))
+                .collect();
+            let mut start = 0;
+            while start + 1 < graphemes.len() {
+                let current = graphemes[start];
+                let fits = |end: usize| {
+                    let range = offset + current..offset + graphemes[end];
+                    if let Some(style) =
+                        table_style.filter(|_| self.content[range.clone()].contains('\t'))
+                    {
+                        self.tab_fields(range, style, measure)
+                            .last()
+                            .map_or(0.0, |(field, x)| {
+                                x + self.line_width(field.clone(), measure)
+                            })
+                            <= width
+                    } else {
+                        self.line_width(range, measure) <= width
+                    }
+                };
+                let limit = graphemes.len() - 1;
+                let fit = if start == 0 && limit <= 256 && fits(limit) {
+                    limit
+                } else {
+                    last_fitting_grapheme(start, limit, fits)
+                };
+                let mut end = fit;
+                let mut next = fit;
+                if fit < limit {
+                    // Prefer a boundary at breaking whitespace. Keep the
+                    // whitespace within a line and consume it at a wrap.
+                    if let Some((before, after)) = (start + 1..=fit)
+                        .rev()
+                        .find(|&i| is_wrap_space(&text[graphemes[i]..graphemes[i + 1]]))
+                        .map(|i| {
+                            let before = (start + 1..i)
+                                .rev()
+                                .find(|&j| !is_wrap_space(&text[graphemes[j]..graphemes[j + 1]]))
+                                .map_or(start + 1, |j| j + 1);
+                            let after = (i + 1..limit)
+                                .find(|&j| !is_wrap_space(&text[graphemes[j]..graphemes[j + 1]]))
+                                .unwrap_or(limit);
+                            (before, after)
+                        })
+                    {
+                        end = before;
+                        next = after;
+                    }
+                }
+                lines.push(offset + current..offset + graphemes[end]);
+                start = next;
+            }
+            if text.is_empty() {
+                lines.push(offset..offset);
+            }
+            offset += hard_line.len();
+        }
+        if self.content.is_empty() || self.content.ends_with('\n') {
+            lines.push(offset..offset);
+        }
+        lines
+    }
+}
+
+fn is_wrap_space(grapheme: &str) -> bool {
+    grapheme
+        .chars()
+        .all(|c| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}'))
+}
+
+fn last_fitting_grapheme(start: usize, limit: usize, fits: impl Fn(usize) -> bool) -> usize {
+    // Probe nearby candidates first so a very long paragraph in a narrow box
+    // does not require shaping most of the remaining paragraph on every line.
+    let mut low = start;
+    let mut high = (start + 1).min(limit);
+    while fits(high) {
+        low = high;
+        if low == limit {
+            return low;
+        }
+        high = low.saturating_add(low - start).min(limit);
+    }
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    // Always consume one grapheme, even when it is wider than the whole box.
+    low.max(start + 1)
 }
 
 /// Returns the font family, size, weight, and style for a paragraph.
@@ -723,20 +1346,38 @@ fn render_blockquote_border(logical_x: f64, y: f64, line_height: f64, out: &mut 
     ));
 }
 
-/// Pushes the list marker `<tspan>` for a paragraph, if any.
-fn push_list_marker(paragraph: &Paragraph, index: usize, out: &mut String) {
-    match paragraph.list_style {
-        ListStyle::None => {}
-        ListStyle::Unordered => out.push_str("<tspan>\u{2022} </tspan>"),
-        ListStyle::Ordered => {
-            let n = index + 1;
-            out.push_str(&format!("<tspan>{n}.</tspan> "))
-        }
+/// Builds the marker for this paragraph and advances its contiguous list.
+fn list_marker(paragraph: &Paragraph, list_number: &mut usize) -> Option<Run> {
+    if paragraph.list_style != ListStyle::Ordered || paragraph.style.code_block {
+        *list_number = 0;
     }
+    if paragraph.style.code_block {
+        return None;
+    }
+    let mut marker = match paragraph.list_style {
+        ListStyle::None => return None,
+        ListStyle::Unordered => Run::new("•"),
+        ListStyle::Ordered => {
+            *list_number += 1;
+            Run::new(format!("{list_number}."))
+        }
+    };
+    if let Some(first) = paragraph.runs.iter().find(|run| !run.text.is_empty()) {
+        marker.font_family.clone_from(&first.font_family);
+        marker.font_size = first.font_size;
+        marker.color = first.color;
+        marker.bold = first.bold;
+        marker.italic = first.italic;
+    }
+    Some(marker)
 }
 
 /// Pushes a run as a `<tspan>` with run-level formatting.
 fn push_run(run: &Run, out: &mut String, high_contrast: bool) {
+    push_run_fragment(run, &run.text, out, high_contrast);
+}
+
+fn push_run_fragment(run: &Run, text: &str, out: &mut String, high_contrast: bool) {
     if let Some(link) = &run.link {
         let href = escape_xml(&link.url);
         if is_safe_href(&link.url) {
@@ -752,6 +1393,8 @@ fn push_run(run: &Run, out: &mut String, high_contrast: bool) {
     }
     if run.italic {
         out.push_str(" font-style=\"italic\"");
+    } else if run.code {
+        out.push_str(" font-style=\"normal\"");
     }
     match (run.underline, run.strikethrough) {
         (true, true) => out.push_str(" text-decoration=\"underline line-through\""),
@@ -794,14 +1437,14 @@ fn push_run(run: &Run, out: &mut String, high_contrast: bool) {
     }
     if run.code {
         let family = run.font_family.as_deref().unwrap_or(CODE_BLOCK_FONT);
-        let family = escape_xml(family);
-        out.push_str(&format!(" font-family=\"{family}\" font-style=\"normal\""));
+        let family = escape_font_family(family);
+        out.push_str(&format!(" font-family=\"{family}\""));
     } else if let Some(family) = &run.font_family {
-        let family = escape_xml(family);
+        let family = escape_font_family(family);
         out.push_str(&format!(" font-family=\"{family}\""));
     }
     out.push('>');
-    out.push_str(&escape_xml(&run.text));
+    out.push_str(&escape_xml(text));
     out.push_str("</tspan>");
 
     if run.link.is_some() {
@@ -1156,7 +1799,14 @@ fn render_passthrough(object: &PassthroughObject, out: &mut String) {
 /// each row's `height`. The first row is rendered bold with a distinct fill
 /// when `header_row` is set. Cell-level fills and borders override the table
 /// defaults.
-fn render_table(table: &TableShape, theme: &Theme, out: &mut String) {
+fn render_table(
+    table: &TableShape,
+    theme: &Theme,
+    shape_index: usize,
+    measure_text: &dyn Fn(&str) -> f64,
+    defs: &mut String,
+    out: &mut String,
+) {
     let frame = table.transform.frame;
     let cx = frame.x + frame.width / 2.0;
     let cy = frame.y + frame.height / 2.0;
@@ -1205,7 +1855,33 @@ fn render_table(table: &TableShape, theme: &Theme, out: &mut String) {
             let cell_rect = Rect::new(left, top, right - left, bottom - top);
             render_cell_rect(cell, cell_rect, is_header, out);
             render_cell_borders(cell, &table.default_borders, cell_rect, out);
-            render_cell_text(cell, cell_rect, is_header, theme, out);
+            if let Some(paragraphs) = cell.rich_paragraphs() {
+                let clip_id = format!("table-cell-{shape_index}-{ri}-{ci}");
+                defs.push_str(&format!(
+                    "<clipPath id=\"{clip_id}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/></clipPath>",
+                    fnum(left), fnum(top), fnum(cell_rect.width.max(0.0)), fnum(cell_rect.height.max(0.0)),
+                ));
+                let text_box = TextBox {
+                    id: String::new(),
+                    frame: cell_rect,
+                    paragraphs: paragraphs.to_vec(),
+                };
+                out.push_str(&format!("<g clip-path=\"url(#{clip_id})\">"));
+                render_text_box(
+                    &text_box,
+                    theme,
+                    0,
+                    true,
+                    &TextWrapping {
+                        measure: measure_text,
+                        clip_id,
+                    },
+                    out,
+                );
+                out.push_str("</g>");
+            } else {
+                render_cell_text(cell, cell_rect, is_header, theme, out);
+            }
         }
     }
 
@@ -1304,7 +1980,7 @@ fn render_cell_text(
     };
     let ty = cell_rect.y + cell_rect.height / 2.0;
     let font_size = fnum(TEXT_FONT_SIZE_EMU);
-    let font = escape_xml(&theme.body_font);
+    let font = escape_font_family(&theme.body_font);
     let weight = if is_header { "bold" } else { "normal" };
     let tx = fnum(tx);
     let ty = fnum(ty);
@@ -1641,7 +2317,7 @@ mod tests {
         let mut slide = slides_core::Slide::default();
         slide.shapes.push(Shape::TextBox(TextBox {
             id: String::new(),
-            frame: rect(100_000.0, 100_000.0, 500_000.0, 200_000.0),
+            frame: rect(100_000.0, 100_000.0, 1_000_000.0, 500_000.0),
             paragraphs: vec![Paragraph {
                 runs: vec![Run::new("Hello")],
                 ..Default::default()
@@ -2186,6 +2862,90 @@ mod tests {
         assert!(out.svg.contains("x=\"811440\""));
     }
 
+    #[test]
+    fn svg_aligns_paragraphs_and_restarts_ordered_lists() {
+        let paragraph = |text, list_style, alignment| Paragraph {
+            runs: vec![Run::new(text)],
+            list_style,
+            style: ParagraphStyle {
+                alignment,
+                ..Default::default()
+            },
+        };
+        let slide = slides_core::Slide {
+            shapes: vec![Shape::TextBox(TextBox {
+                id: String::new(),
+                frame: rect(0.0, 0.0, 3_000_000.0, 4_000_000.0),
+                paragraphs: vec![
+                    paragraph("Center", ListStyle::None, ParagraphAlignment::Center),
+                    paragraph("First", ListStyle::Ordered, ParagraphAlignment::Left),
+                    paragraph("Second", ListStyle::Ordered, ParagraphAlignment::Right),
+                    paragraph("Plain", ListStyle::None, ParagraphAlignment::Left),
+                    paragraph("Restart", ListStyle::Ordered, ParagraphAlignment::Left),
+                    paragraph("Bullet", ListStyle::Unordered, ParagraphAlignment::Left),
+                ],
+            })],
+            ..Default::default()
+        };
+        let svg = render(&slide).svg;
+        let lines: Vec<_> = svg
+            .split("<text ")
+            .skip(1)
+            .map(|line| line.split("</text>").next().unwrap())
+            .collect();
+        assert!(lines[0].starts_with("x=\"1500000\""));
+        assert!(lines[0].contains("text-anchor=\"middle\""));
+        assert!(lines[4].starts_with("x=\"2908560\""));
+        assert!(lines[4].contains("text-anchor=\"end\""));
+        assert_eq!(
+            lines
+                .iter()
+                .filter_map(|line| ["1.", "2.", "•"]
+                    .into_iter()
+                    .find(|marker| line.ends_with(&format!(">{marker}</tspan>"))))
+                .collect::<Vec<_>>(),
+            ["1.", "2.", "1.", "•"],
+        );
+    }
+
+    #[test]
+    fn svg_wraps_styled_list_items_with_a_hanging_indent() {
+        let slide = slides_core::Slide {
+            shapes: vec![Shape::TextBox(TextBox {
+                id: String::new(),
+                frame: rect(0.0, 0.0, 1_850_000.0, 3_000_000.0),
+                paragraphs: vec![Paragraph {
+                    runs: vec![Run::new("WIDE WIDE WIDE WIDE WIDE WIDE WIDE WIDE")
+                        .font("JetBrains Mono")
+                        .font_size(190_500.0)
+                        .color(Color::rgb(34, 65, 215))],
+                    list_style: ListStyle::Unordered,
+                    style: ParagraphStyle {
+                        indent_level: 1,
+                        ..Default::default()
+                    },
+                }],
+            })],
+            ..Default::default()
+        };
+        let svg = render(&slide).svg;
+        assert_eq!(svg.matches(">•</tspan>").count(), 1);
+        let mut lines = svg
+            .split("<text ")
+            .skip(2)
+            .map(|line| line.split("</text>").next().unwrap());
+        let first = lines.next().unwrap();
+        let x = first.split_whitespace().next().unwrap();
+        let remaining: Vec<_> = lines.collect();
+        assert!(!remaining.is_empty());
+        for line in std::iter::once(first).chain(remaining) {
+            assert!(line.starts_with(x), "{line}");
+            assert!(line.contains("font-size=\"190500\""), "{line}");
+            assert!(line.contains("font-family=\"JetBrains Mono\""), "{line}");
+            assert!(line.contains("fill=\"#2241d7\""), "{line}");
+        }
+    }
+
     /// Builds a 2x2 table at the origin filling a 2,000,000 x 1,000,000 frame.
     fn sample_table() -> TableShape {
         let mut table = TableShape::default_grid(2, 2, rect(0.0, 0.0, 2_000_000.0, 1_000_000.0));
@@ -2208,6 +2968,213 @@ mod tests {
         assert!(out.svg.contains(">B<"));
         assert!(out.svg.contains(">C<"));
         assert!(out.svg.contains(">D<"));
+    }
+
+    #[test]
+    fn rich_table_cell_renders_runs_and_clips_to_cell() {
+        let mut table = TableShape::default_grid(1, 1, rect(0.0, 0.0, 4_000_000.0, 1_000_000.0));
+        let mut red = Run::new("Styled");
+        red.bold = true;
+        red.italic = true;
+        red.color = Some(Color::rgb(200, 30, 40));
+        table.cell_mut(0, 0).unwrap().set_rich_text(vec![
+            Paragraph {
+                runs: vec![red],
+                ..Default::default()
+            },
+            Paragraph {
+                runs: vec![Run::new("Second")],
+                ..Default::default()
+            },
+        ]);
+        let mut slide = slides_core::Slide::default();
+        slide.shapes.push(Shape::Table(table));
+        let svg = render(&slide).svg;
+        assert!(svg.contains("table-cell-0-0-0"));
+        assert!(svg.contains("font-weight=\"bold\""));
+        assert!(svg.contains("font-style=\"italic\""));
+        assert!(svg.contains("#c81e28"));
+        assert!(svg.contains("Styled") && svg.contains("Second"));
+        assert!(svg.contains("height=\"1000000\""));
+    }
+
+    #[test]
+    fn rich_cell_tab_stops_align_fields_across_runs() {
+        use slides_core::{TabAlignment, TabStop};
+        let measure = |svg: &str| -> f64 {
+            svg.split('>')
+                .skip(1)
+                .filter_map(|s| s.split_once('<').map(|(text, _)| text.len()))
+                .sum::<usize>() as f64
+                * 100_000.0
+        };
+        let paragraph = Paragraph {
+            runs: vec![Run::new("A\t12"), Run::new(".34")],
+            ..Default::default()
+        };
+        let theme = Theme::default();
+        let text = ParagraphText::new(&paragraph, &theme, true);
+        for (alignment, expected) in [
+            (TabAlignment::Left, 1_000_000.0),
+            (TabAlignment::Center, 750_000.0),
+            (TabAlignment::Right, 500_000.0),
+            (TabAlignment::Decimal, 800_000.0),
+        ] {
+            let style = ParagraphStyle {
+                tab_stops: Some(vec![TabStop {
+                    position: 1_000_000,
+                    alignment,
+                }]),
+                ..Default::default()
+            };
+            let fields = text.tab_fields(0..text.content.len(), &style, &measure);
+            assert_eq!(fields[1].1, expected, "{alignment:?}");
+        }
+        let style = ParagraphStyle {
+            default_tab_size: Some(300_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            text.tab_fields(0..text.content.len(), &style, &measure)[1].1,
+            300_000.0
+        );
+        let style = ParagraphStyle {
+            default_tab_size: Some(0),
+            tab_stops: Some(vec![TabStop {
+                position: -1,
+                alignment: TabAlignment::Left,
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(
+            text.tab_fields(0..text.content.len(), &style, &measure)[1].1,
+            457_200.0
+        );
+    }
+
+    #[test]
+    fn tabbed_and_plain_list_lines_share_paragraph_alignment() {
+        use slides_core::{TabAlignment, TabStop};
+        let measure = |_: &str| 100_000.0;
+        for (alignment, factor, anchor) in [
+            (ParagraphAlignment::Center, 0.5, "middle"),
+            (ParagraphAlignment::Right, 1.0, "end"),
+        ] {
+            let mut table =
+                TableShape::default_grid(1, 1, rect(0.0, 0.0, 4_000_000.0, 2_000_000.0));
+            table.cell_mut(0, 0).unwrap().set_rich_text(vec![Paragraph {
+                runs: vec![Run::new("A\tB\nC")],
+                list_style: ListStyle::Unordered,
+                style: ParagraphStyle {
+                    alignment,
+                    tab_stops: Some(vec![TabStop {
+                        position: 1_000_000,
+                        alignment: TabAlignment::Left,
+                    }]),
+                    ..Default::default()
+                },
+            }]);
+            let slide = slides_core::Slide {
+                shapes: vec![Shape::Table(table)],
+                ..Default::default()
+            };
+            let svg = render_slide_with_text_wrapping(
+                &slide,
+                &Theme::default(),
+                &MediaStore::new(),
+                &RenderOptions::default(),
+                &measure,
+            )
+            .svg;
+            let lines: Vec<_> = svg
+                .split("<text ")
+                .skip(1)
+                .map(|s| s.split("</text>").next().unwrap())
+                .collect();
+            assert_eq!(lines.len(), 4);
+            let left = TABLE_TEXT_PADDING_EMU + 100_000.0 + LIST_MARKER_GAP_EMU;
+            let right = 4_000_000.0 - TABLE_TEXT_PADDING_EMU;
+            let x = left + (right - left) * factor;
+            let start = x - 1_100_000.0 * factor;
+            assert!(
+                lines[0].starts_with(&format!("x=\"{}\"", fnum(start - LIST_MARKER_GAP_EMU))),
+                "{alignment:?}: {}",
+                lines[0]
+            );
+            assert!(lines[1].starts_with(&format!("x=\"{}\"", fnum(start))));
+            assert!(lines[2].starts_with(&format!("x=\"{}\"", fnum(start + 1_000_000.0))));
+            assert!(lines[3].starts_with(&format!("x=\"{}\"", fnum(x))));
+            assert!(lines[3].contains(&format!("text-anchor=\"{anchor}\"")));
+        }
+    }
+
+    #[test]
+    fn first_line_of_next_paragraph_uses_both_line_boxes() {
+        use slides_core::ParagraphSpacing;
+        let mut table = TableShape::default_grid(1, 1, rect(0.0, 0.0, 3_000_000.0, 1_000_000.0));
+        let first = Paragraph {
+            runs: vec![Run::new("A")],
+            ..Default::default()
+        };
+        let second = Paragraph {
+            runs: vec![Run::new("B")],
+            style: ParagraphStyle {
+                line_spacing: Some(ParagraphSpacing::Percent(300_000)),
+                space_before: Some(ParagraphSpacing::Percent(100_000)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        table
+            .cell_mut(0, 0)
+            .unwrap()
+            .set_rich_text(vec![first, second]);
+        let slide = slides_core::Slide {
+            shapes: vec![Shape::Table(table)],
+            ..Default::default()
+        };
+        let svg = render(&slide).svg;
+        assert!(svg.contains("y=\"125730\""));
+        assert!(svg.contains("y=\"614680\""));
+    }
+
+    #[test]
+    fn rich_cell_spacing_and_tab_positions_appear_in_svg() {
+        use slides_core::{ParagraphSpacing, TabAlignment, TabStop};
+        let mut table = TableShape::default_grid(1, 1, rect(0.0, 0.0, 4_000_000.0, 2_000_000.0));
+        let first = Paragraph {
+            runs: vec![Run::new("A\t"), Run::new("B")],
+            style: ParagraphStyle {
+                space_before: Some(ParagraphSpacing::Points(100)),
+                space_after: Some(ParagraphSpacing::Points(200)),
+                tab_stops: Some(vec![TabStop {
+                    position: 1_000_000,
+                    alignment: TabAlignment::Left,
+                }]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let second = Paragraph {
+            runs: vec![Run::new("C")],
+            style: ParagraphStyle {
+                line_spacing: Some(ParagraphSpacing::Percent(200_000)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        table
+            .cell_mut(0, 0)
+            .unwrap()
+            .set_rich_text(vec![first, second]);
+        let slide = slides_core::Slide {
+            shapes: vec![Shape::Table(table)],
+            ..Default::default()
+        };
+        let svg = render(&slide).svg;
+        assert!(svg.contains("x=\"1038100\""));
+        assert!(svg.contains("y=\"138430\""));
+        assert!(svg.contains("y=\"425767.5\""));
     }
 
     #[test]

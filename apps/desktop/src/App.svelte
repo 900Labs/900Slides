@@ -2,9 +2,11 @@
   import { invokeApp as invoke } from './lib/invokeDeckSnapshot'
   import { listen } from '@tauri-apps/api/event'
   import { tick } from 'svelte'
+  import { createDraftQueue } from './lib/draftQueue.js'
   import { open, save } from '@tauri-apps/plugin-dialog'
   import SlideThumbnail from './SlideThumbnail.svelte'
   import SlideCanvas from './SlideCanvas.svelte'
+  import TableParagraphControls from './TableParagraphControls.svelte'
   import ShapePicker from './ShapePicker.svelte'
   import Presenter from './Presenter.svelte'
   import AudienceWindow from './AudienceWindow.svelte'
@@ -16,11 +18,15 @@
   import VersionHistory from './VersionHistory.svelte'
   import TemplatePicker from './TemplatePicker.svelte'
   import SaveChangesDialog from './SaveChangesDialog.svelte'
-  import { confirmDocumentTransition, documentFileName } from './lib/documentLifecycle.js'
+  import ExportWarningsDialog from './ExportWarningsDialog.svelte'
+  import { confirmDocumentTransition, documentFileName, saveWithConflictProtection } from './lib/documentLifecycle.js'
   import Comments from './Comments.svelte'
   import AccessibilityPanel from './AccessibilityPanel.svelte'
   import AnimationPane from './AnimationPane.svelte'
   import { fitCanvasScale } from './lib/canvasScale.js'
+  import { bundledFamilies } from './lib/slideFonts'
+  import { canRetainTableCell } from './lib/textBoxEditing.js'
+  import type { ParagraphStylePatch, RunFormat, RunStylePatch } from './lib/textBoxEditing.js'
   import { resetThumbnailCache, thumbnailDeckRenderKey } from './lib/thumbnailCache.js'
   import type {
     AccessibilityReportDto,
@@ -34,12 +40,10 @@
     HeadingLevelDto,
     ImageShapeSnapshot,
     ParagraphDto,
-    ParagraphStyleDto,
     PassthroughSnapshot,
     PlaceholderDefDto,
     RecoverySnapshot,
     RectDto,
-    RunDto,
     ShapeSnapshot,
     SlideSectionDto,
     SlideSizeDto,
@@ -50,7 +54,6 @@
     TextBoxSnapshot,
     TransformDto,
     TransitionKindDto,
-    VerticalAlignDto,
     WarningDto,
   } from './lib/types'
 
@@ -60,18 +63,24 @@
   const isAudience = window.location.hash === '#/audience'
 
   let deck = $state<DeckSnapshot | null>(null)
-  let documentStatus = $state<{ path: string | null; isDirty: boolean }>({ path: null, isDirty: false })
+  let documentStatus = $state<{ path: string | null; importSource: string | null; isDirty: boolean }>({
+    path: null, importSource: null, isDirty: false,
+  })
   let documentBusy = $state(false)
-  let canvasEditor = $state<{ flushEdits: () => Promise<void> } | undefined>()
+  let applyingHistory = $state(false)
+  let canvasEditor = $state<ReturnType<typeof SlideCanvas> | undefined>()
   let notesEditor = $state<{ flushEdits: () => Promise<void> } | undefined>()
   let canvasDraftDirty = $state(false)
   let notesDraftDirty = $state(false)
-  let savePrompt = $state<{ action: string; resolve: (choice: 'save' | 'discard' | 'cancel') => void } | null>(null)
+  let altTextDraftDirty = $state(false)
+  type SaveChoice = 'save' | 'discard' | 'cancel'
+  let savePrompt = $state<{ action?: string; conflict?: boolean; resolve: (choice: SaveChoice) => void } | null>(null)
   let showInspector = $state(true)
   let statusRequest = 0
   let pendingDraftCommit: Promise<void> = Promise.resolve()
-  const documentName = $derived(documentFileName(documentStatus.path))
-  const hasUnsavedChanges = $derived(documentStatus.isDirty || canvasDraftDirty || notesDraftDirty)
+  const documentPath = $derived(documentStatus.path ?? documentStatus.importSource)
+  const documentName = $derived(documentFileName(documentPath))
+  const hasUnsavedChanges = $derived(documentStatus.isDirty || canvasDraftDirty || notesDraftDirty || altTextDraftDirty)
   let activeIndex = $state(0)
   let warnings = $state<WarningDto[]>([])
   let showWarnings = $state(true)
@@ -114,6 +123,7 @@
    *  accessibility panel); null draws no selection ring. */
   let a11ySelectedShapeIndex = $state<number | null>(null)
   /** Index of the shape the user has selected on the canvas, or null. */
+  let altTextDraftRevision = $state(0)
   let selectedShapeIndex = $state<number | null>(null)
   /** Index of a text box currently in text-edit mode, or null. */
   let editingShapeIndex = $state<number | null>(null)
@@ -133,24 +143,22 @@
   let templates = $state<TemplateInfoDto[]>([])
   /** Whether the export dropdown menu is open. */
   let showExportMenu = $state(false)
+  let exportButton = $state<HTMLButtonElement>()
+  let exportMenu = $state<HTMLDivElement>()
+  type ExportFormat = 'svg' | 'png' | 'pdf' | 'odp'
   /** Which export is currently running (`''` when idle). */
-  let exporting = $state<'' | 'svg' | 'png' | 'pdf'>('')
+  let exporting = $state<'' | ExportFormat>('')
+  let exportPrompt = $state<{ title: string; warnings: string[]; resolve: (proceed: boolean) => void } | null>(null)
   /** Human-readable error from the last export, shown until dismissed. */
   let exportError = $state('')
   /** Human-readable failure for editor actions. Never leave a command failure in
    *  the developer console as the only feedback path. */
   let actionError = $state('')
-  /** Active text-box paragraph the cursor is in, so the toolbar can show and
-   *  edit paragraph-level options (e.g. code-step ranges) for it. */
-  let activeTextTarget = $state<{
-    shapeIndex: number
-    paragraphIndex: number
-    style: ParagraphStyleDto
-  } | null>(null)
-  /** Bound step-ranges input, so committing the value does not hide it. */
-  let codeStepsInput = $state<HTMLInputElement | null>(null)
   /** Whether the shape picker flyout is open. */
   let showShapeFlyout = $state(false)
+  let textBoxButton = $state<HTMLButtonElement>()
+  let shapePickerButton = $state<HTMLButtonElement>()
+  let shapePickerPopover = $state<HTMLDivElement>()
   /** Whether "Text Box" creation mode is armed (next canvas click places one). */
   let creatingTextBox = $state(false)
   /** Selected geometric primitive awaiting a click or drag on the canvas. */
@@ -345,6 +353,7 @@
   async function flushEditorDrafts(): Promise<void> {
     await canvasEditor?.flushEdits()
     await notesEditor?.flushEdits()
+    await altTextDrafts.flush()
   }
 
   function commitEditorDraft(task: () => Promise<void>): Promise<void> {
@@ -358,6 +367,22 @@
       await notesEditor?.flushEdits()
       rightPanelTab = tab
     } catch (error) { reportActionError('Could not save the notes edit', error) }
+  }
+
+  async function handleInspectorTabKey(event: KeyboardEvent): Promise<void> {
+    const tabs = ['style', 'text', 'arrange', 'notes', 'animation'] as const
+    const index = tabs.indexOf(rightPanelTab)
+    let next = index
+    if (event.key === 'ArrowRight') next = (index + 1) % tabs.length
+    else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = tabs.length - 1
+    else return
+    event.preventDefault()
+    event.stopPropagation()
+    await selectInspectorTab(tabs[next])
+    await tick()
+    document.getElementById(`inspector-tab-${rightPanelTab}`)?.focus()
   }
 
   async function openVersionHistory(): Promise<void> {
@@ -385,12 +410,13 @@
       })
       selectedShapeIndex = (deck.slides[activeIndex]?.shapes.length ?? 1) - 1
       editingShapeIndex = selectedShapeIndex
+      if (rightPanelTab === 'style') rightPanelTab = 'text'
       await tick()
       canvasAreaEl?.querySelector<HTMLTextAreaElement>('textarea.text-box')?.focus()
     } catch (error) { reportActionError('Could not add a title', error) }
   }
 
-  function chooseSaveAction(choice: 'save' | 'discard' | 'cancel'): void {
+  function chooseSaveAction(choice: SaveChoice): void {
     const prompt = savePrompt
     savePrompt = null
     prompt?.resolve(choice)
@@ -456,14 +482,14 @@
     await newDeck(templateName)
   }
 
-  /** Opens an existing .pptx file via the system dialog. */
+  /** Opens an existing PPTX or imports an ODP via the system dialog. */
   async function onOpen(): Promise<void> {
     if (documentBusy) return
     documentBusy = true
     try {
       const path = await open({
         multiple: false,
-        filters: [{ name: 'Presentation', extensions: ['pptx'] }],
+        filters: [{ name: 'Presentations (PPTX, ODP)', extensions: ['pptx', 'odp'] }],
       })
       if (typeof path !== 'string') return
       const decision = await confirmTransition('opening another presentation')
@@ -477,19 +503,30 @@
     }
   }
 
+  function choosePptxPath(defaultPath: string): Promise<string | null> {
+    return save({ defaultPath, filters: [{ name: 'PowerPoint presentation', extensions: ['pptx'] }] })
+  }
+
+  async function chooseConflictCopy(suggestion: string): Promise<string | null> {
+    const choice = await new Promise<SaveChoice>((resolve) => {
+      savePrompt = { conflict: true, resolve }
+    })
+    return choice === 'save' ? choosePptxPath(suggestion) : null
+  }
+
   /** Save reuses the current file; Save As always chooses a new destination. */
   async function saveDocument(saveAs: boolean): Promise<boolean> {
     await flushEditorDrafts()
     await refreshDocumentStatus()
     let path = documentStatus.path
     if (saveAs || !path) {
-      path = await save({
-        defaultPath: path ?? 'Untitled presentation.pptx',
-        filters: [{ name: 'PowerPoint presentation', extensions: ['pptx'] }],
-      })
+      path = await choosePptxPath(path ?? (documentStatus.importSource ? `${exportStem()}.pptx` : 'Untitled presentation.pptx'))
       if (!path) return false
     }
-    const status = await invoke<typeof documentStatus>('save_deck', { path })
+    const status = await saveWithConflictProtection(
+      path, (destination) => invoke<typeof documentStatus>('save_deck', { path: destination }), chooseConflictCopy,
+    )
+    if (!status) return false
     statusRequest += 1
     documentStatus = status
     actionError = ''
@@ -523,69 +560,175 @@
 
   /** Filename stem used as the default for export save dialogs. */
   function exportStem(): string {
-    return documentStatus.path ? documentName.replace(/\.pptx$/i, '') : 'presentation'
+    return documentPath ? documentName.replace(/\.(pptx|odp)$/i, '') : 'presentation'
   }
 
-  /** Guards an export: disables the menu, surfaces errors, clears the busy flag. */
-  async function runExport(kind: 'svg' | 'png' | 'pdf', task: () => Promise<void>): Promise<void> {
-    exporting = kind
+  function warningText(warning: WarningDto): string {
+    const slideIndex = deck?.slides.findIndex((slide) => slide.id === warning.slideId) ?? -1
+    return slideIndex >= 0 ? `Slide ${slideIndex + 1} · ${warning.message}` : warning.message
+  }
+
+  async function confirmExport(title: string, warnings: WarningDto[]): Promise<boolean> {
+    if (warnings.length === 0) return true
+    return new Promise((resolve) => {
+      exportPrompt = { title, warnings: warnings.map(warningText), resolve }
+    })
+  }
+
+  function chooseExport(proceed: boolean): void {
+    const prompt = exportPrompt
+    exportPrompt = null
+    prompt?.resolve(proceed)
+  }
+
+  /** Serializes export preparation and writing with other document actions. */
+  async function runExport(
+    kind: ExportFormat,
+    choosePath: () => Promise<string | null>,
+    task: (path: string) => Promise<void>,
+  ): Promise<void> {
+    if (documentBusy) return
+    documentBusy = true
     exportError = ''
     try {
       await flushEditorDrafts()
-      await task()
+      const path = await choosePath()
+      if (!path) return
+      exporting = kind
+      await task(path)
     } catch (error) {
       exportError = error instanceof Error ? error.message : String(error)
     } finally {
       exporting = ''
+      documentBusy = false
     }
+  }
+
+  async function toggleExportMenu(): Promise<void> {
+    if (showExportMenu) {
+      closeExportMenu()
+      return
+    }
+    showExportMenu = true
+    await tick()
+    exportMenu?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
+  }
+
+  function closeExportMenu(): void {
+    showExportMenu = false
+    exportButton?.focus()
+  }
+
+  function handleExportMenuKey(event: KeyboardEvent): void {
+    if (event.key === 'Tab') {
+      setTimeout(() => { showExportMenu = false }, 0)
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeExportMenu()
+      return
+    }
+    const items = Array.from(exportMenu?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])
+    const current = items.indexOf(document.activeElement as HTMLButtonElement)
+    let next = current
+    if (event.key === 'ArrowDown') next = (current + 1) % items.length
+    else if (event.key === 'ArrowUp') next = (current + items.length - 1) % items.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = items.length - 1
+    else return
+    event.preventDefault()
+    event.stopPropagation()
+    items[next]?.focus()
   }
 
   /** Exports the current slide as a standalone SVG via the system save dialog. */
   async function onExportSvg(): Promise<void> {
-    showExportMenu = false
+    if (showExportMenu) closeExportMenu()
     const slide = deck?.slides[activeIndex]
     if (!slide) return
-    const path = await save({
+    await runExport('svg', () => save({
       defaultPath: `${exportStem()}-slide-${activeIndex + 1}.svg`,
       filters: [{ name: 'SVG', extensions: ['svg'] }],
-    })
-    if (typeof path !== 'string') return
-    await runExport('svg', () => invoke('export_svg', { slideId: slide.id, filePath: path }))
+    }), (filePath) => invoke('export_svg', { slideId: slide.id, filePath }))
   }
 
   /** Exports the current slide as a 2x PNG via the system save dialog. */
   async function onExportPng(): Promise<void> {
-    showExportMenu = false
+    if (showExportMenu) closeExportMenu()
     const slide = deck?.slides[activeIndex]
     if (!slide) return
-    const path = await save({
-      defaultPath: `${exportStem()}-slide-${activeIndex + 1}.png`,
-      filters: [{ name: 'PNG', extensions: ['png'] }],
-    })
-    if (typeof path !== 'string') return
-    await runExport('png', () =>
-      invoke('export_png', { slideId: slide.id, scale: 2, filePath: path }),
-    )
+    await runExport('png', async () => {
+      const warnings = await invoke<WarningDto[]>('get_export_font_warnings', { slideId: slide.id })
+      if (!await confirmExport('Font substitutions in PNG export', warnings)) return null
+      return save({
+        defaultPath: `${exportStem()}-slide-${activeIndex + 1}.png`,
+        filters: [{ name: 'PNG', extensions: ['png'] }],
+      })
+    }, (filePath) => invoke('export_png', { slideId: slide.id, scale: 2, filePath }))
   }
 
   /** Exports the entire deck as a multi-page PDF via the system save dialog. */
   async function onExportPdf(): Promise<void> {
-    showExportMenu = false
+    if (showExportMenu) closeExportMenu()
     if (!deck) return
-    const path = await save({
-      defaultPath: `${exportStem()}.pdf`,
-      filters: [{ name: 'PDF', extensions: ['pdf'] }],
-    })
-    if (typeof path !== 'string') return
-    await runExport('pdf', () => invoke('export_pdf', { filePath: path }))
+    await runExport('pdf', async () => {
+      const warnings = await invoke<WarningDto[]>('get_export_font_warnings')
+      if (!await confirmExport('Font substitutions in PDF export', warnings)) return null
+      return save({ defaultPath: `${exportStem()}.pdf`, filters: [{ name: 'PDF', extensions: ['pdf'] }] })
+    }, (filePath) => invoke('export_pdf', { filePath }))
+  }
+
+  /** Exports the whole deck as an ODP copy after reviewing known losses. */
+  async function onExportOdp(): Promise<void> {
+    if (showExportMenu) closeExportMenu()
+    if (!deck) return
+    let expectedWarnings: WarningDto[] = []
+    await runExport('odp', async () => {
+      expectedWarnings = await invoke<WarningDto[]>('get_odp_export_warnings')
+      if (!await confirmExport('Changes in ODP export', expectedWarnings)) return null
+      const suffix = documentStatus.importSource ? '-export' : ''
+      return save({
+        defaultPath: `${exportStem()}${suffix}.odp`,
+        filters: [{ name: 'OpenDocument presentation', extensions: ['odp'] }],
+      })
+    }, (filePath) => invoke('export_odp', { filePath, expectedWarnings }))
+  }
+
+  async function applyHistory(action: 'undo' | 'redo'): Promise<void> {
+    if (documentBusy || applyingHistory) return
+    applyingHistory = true
+    try {
+      await flushEditorDrafts()
+      canvasEditor?.resetTextTypingFormat()
+      const snapshot = await invoke<DeckSnapshot>(action)
+
+      const before = activeSlide
+      const after = snapshot.slides.find((slide) => slide.id === before?.id)
+      const keepCell = activeCell !== null && activeCell.shapeIndex === selectedShapeIndex &&
+        snapshot.id === deck?.id && canRetainTableCell(before, after, activeCell)
+      const restoreSelection = keepCell ? canvasEditor?.captureCellHistorySelection() : undefined
+
+      deck = snapshot
+      retainSlideSelection(before?.id, keepCell)
+      if (restoreSelection) {
+        await tick()
+        restoreSelection()
+      }
+    } finally {
+      applyingHistory = false
+    }
   }
 
   /** Undoes the last edit and refreshes from the returned snapshot. */
   async function onUndo(): Promise<void> {
-    const selectedSlideId = activeSlide?.id
-    await flushEditorDrafts()
-    deck = await invoke<DeckSnapshot>('undo')
-    retainSlideSelection(selectedSlideId)
+    await applyHistory('undo')
+  }
+
+  function handleTextHistory(action: 'undo' | 'redo'): void {
+    const operation = action === 'undo' ? onUndo : onRedo
+    void operation().catch((error) => reportActionError('Could not change edit history', error))
   }
 
   /** Adopts a deck restored from version history (reversible via Undo). */
@@ -708,289 +851,92 @@
     }
   }
 
-  /** Finds the run index in a paragraph that contains the given character position. */
-  function runIndexAtPosition(paragraph: ParagraphDto, position: number): number {
-    if (paragraph.runs.length === 0) return 0
-    let offset = 0
-    for (let i = 0; i < paragraph.runs.length; i++) {
-      const run = paragraph.runs[i]
-      if (position <= offset + run.text.length) {
-        return i
-      }
-      offset += run.text.length
+  const textFormatting = $derived(selectedShapeIndex === null ? undefined : canvasEditor?.getTextFormatState(selectedShapeIndex))
+
+  function keepTextSelection(event: PointerEvent): void {
+    if (event.button === 0 && document.activeElement?.matches('textarea.text-box, textarea.table-cell-input')) {
+      event.preventDefault()
     }
-    return paragraph.runs.length - 1
   }
 
-  /** Captures the paragraph the cursor is currently in, so the toolbar can show
-   *  and edit its paragraph-level style (e.g. code-step ranges). It updates the
-   *  target whenever a slide text area is focused and keeps it while the
-   *  step-ranges input itself is focused (so committing the value does not hide
-   *  the field). When focus is elsewhere the previous capture is retained until
-   *  a slide change clears it. */
-  function refreshActiveTextTarget(): void {
+  async function toggleRunFormat(format: RunFormat): Promise<void> {
+    if (documentBusy || selectedShapeIndex === null) return
+    try {
+      await canvasEditor?.applyTextFormat(selectedShapeIndex, format)
+    } catch (error) {
+      reportActionError('Could not format the text', error)
+    }
+  }
+
+  function runNativeTextFormat(format: RunFormat): void {
     const active = document.activeElement
-    if (codeStepsInput && active === codeStepsInput) return
-    if (!(active instanceof HTMLTextAreaElement)) return
-    const slideId = active.dataset.slideId
-    const shapeIndexRaw = active.dataset.shapeIndex
-    if (!slideId || shapeIndexRaw === undefined || !activeSlide) return
-    const shapeIndex = Number(shapeIndexRaw)
-    const shape = activeSlide.shapes[shapeIndex]
-    if (!shape || shape.kind !== 'text_box') return
-    const textBox = shape.value as TextBoxSnapshot
-    const selection = active.selectionStart ?? 0
-    const linesBefore = active.value.slice(0, selection).split('\n')
-    const paragraphIndex = Math.max(0, linesBefore.length - 1)
-    const paragraph = textBox.paragraphs[paragraphIndex]
-    if (!paragraph) return
-    activeTextTarget = { shapeIndex, paragraphIndex, style: paragraph.style }
+    if (active?.matches('input, select, textarea:not(.text-box, .table-cell-input), [contenteditable="true"]')) return
+    void toggleRunFormat(format)
   }
 
-  /** Id of the slide the capture was taken from, so a slide change clears it. */
-  let lastCapturedSlideId: string | undefined
-
-  // Track the focused paragraph as the cursor moves between text boxes and
-  // lines, so the code-step field reflects the active code block.
-  $effect(() => {
-    const handler = (): void => refreshActiveTextTarget()
-    document.addEventListener('selectionchange', handler)
-    document.addEventListener('focusin', handler)
-    return () => {
-      document.removeEventListener('selectionchange', handler)
-      document.removeEventListener('focusin', handler)
+  const familyChoices = $derived.by(() => {
+    const families = new Set<string>(bundledFamilies)
+    for (const name of [deck?.theme.bodyFont, deck?.theme.headingFont, textFormatting?.fontFamily]) {
+      if (name && name !== 'mixed') families.add(name)
     }
+    return [...families]
   })
+  const fontPoints = $derived(typeof textFormatting?.fontSize === 'number'
+    ? Math.round(textFormatting.fontSize / 127) / 100 : '')
+  const textColor = $derived(textFormatting?.color && textFormatting.color !== 'mixed'
+    ? colorToHex(textFormatting.color) : undefined)
+  const alignments = ['left', 'center', 'right'] as const
 
-  // Clear stale captures on slide changes, and re-capture after any edit so the
-  // field stays in sync with the now-updated paragraph.
-  $effect(() => {
-    void deck
-    const slideId = activeSlide?.id
-    if (slideId !== lastCapturedSlideId) {
-      activeTextTarget = null
-      lastCapturedSlideId = slideId
-    }
-    refreshActiveTextTarget()
-  })
-
-  /** Identifies the active text box, paragraph, and run from the focused textarea. */
-  function getTextTarget():
-    | {
-        slideId: string
-        shapeIndex: number
-        paragraphIndex: number
-        runIndex: number
-        run: RunDto
-        paragraph: ParagraphDto
-      }
-    | null {
-    const active = document.activeElement
-    if (!(active instanceof HTMLTextAreaElement)) return null
-    const slideId = active.dataset.slideId
-    const shapeIndexRaw = active.dataset.shapeIndex
-    if (!slideId || shapeIndexRaw === undefined) return null
-    const shapeIndex = Number(shapeIndexRaw)
-    if (!activeSlide) return null
-    const shape = activeSlide.shapes[shapeIndex]
-    if (!shape || shape.kind !== 'text_box') return null
-    const textBox = shape.value as TextBoxSnapshot
-
-    const selection = active.selectionStart ?? 0
-    const text = active.value
-    const linesBefore = text.slice(0, selection).split('\n')
-    const paragraphIndex = Math.max(0, linesBefore.length - 1)
-    const paragraphText = linesBefore[linesBefore.length - 1] ?? ''
-
-    const paragraph = textBox.paragraphs[paragraphIndex]
-    if (!paragraph) return null
-    const paragraphRunsText = paragraph.runs.map((r) => r.text).join('')
-    const position = paragraphText.length
-    const runIndex =
-      paragraphText === paragraphRunsText
-        ? runIndexAtPosition(paragraph, position)
-        : paragraph.runs.length > 0
-          ? 0
-          : 0
-    const run = paragraph.runs[runIndex] ?? {
-      text: '',
-      bold: false,
-      italic: false,
-      underline: false,
-      strikethrough: false,
-      verticalAlign: 'baseline' as const,
-      code: false,
-    }
-    return { slideId, shapeIndex, paragraphIndex, runIndex, run, paragraph }
+  function captureRange(): void {
+    if (selectedShapeIndex !== null) canvasEditor?.captureTextSelection(selectedShapeIndex)
   }
 
-  /** Applies a run-level boolean flag. When a text box is being edited, it
-   *  toggles the active run; otherwise it applies to every run in the selected
-   *  text box. */
-  async function toggleRunFlag(flag: 'bold' | 'italic' | 'underline' | 'strikethrough' | 'code'): Promise<void> {
-    await flushEditorDrafts()
-    const target = getTextTarget()
-    if (target) {
-      const value = !target.run[flag]
-      deck = await invoke<DeckSnapshot>('set_run_style', {
-        slideId: target.slideId,
-        shapeIndex: target.shapeIndex,
-        paragraphIndex: target.paragraphIndex,
-        runIndex: target.runIndex,
-        [flag]: value,
-      })
+  async function setRunStyle(patch: RunStylePatch): Promise<void> {
+    if (documentBusy || selectedShapeIndex === null) return
+    try {
+      await canvasEditor?.applyRunStyle(selectedShapeIndex, patch)
+    } catch (error) {
+      reportActionError('Could not format the text', error)
+    }
+  }
+
+  function finishInspectorInput(event: KeyboardEvent & { currentTarget: HTMLInputElement }, previous: string): void {
+    if (event.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.key === 'Escape') event.currentTarget.value = previous
+    event.currentTarget.blur()
+    if (editingShapeIndex !== null) {
+      canvasAreaEl?.querySelector<HTMLTextAreaElement>('textarea.text-box')?.focus()
+    } else if (activeCell && selectedShapeIndex === activeCell.shapeIndex) {
+      const { shapeIndex, row, col } = activeCell
+      canvasAreaEl?.querySelector<HTMLTextAreaElement>(
+        `textarea.table-cell-input[data-shape-index="${shapeIndex}"][data-row="${row}"][data-col="${col}"]`,
+      )?.focus()
+    }
+  }
+
+  function changePointSize(input: HTMLInputElement): void {
+    if (!input.validity.valid) {
+      input.value = String(fontPoints)
+      actionError = 'Choose a font size from 1 to 400 points, or clear the field for automatic sizing.'
       return
     }
-    await applyRunFlagToAll((run) => ({ ...run, [flag]: !allRunsHave(run, flag) }))
+    void setRunStyle({ fontSize: input.value === '' ? undefined : Math.round(input.valueAsNumber * 100) * 127 })
   }
 
-  /** Returns true when every run in the selected text box already has `flag`
-   *  set; used to decide whether applying to all should turn the flag on/off. */
-  function allRunsHave(run: RunDto, flag: 'bold' | 'italic' | 'underline' | 'strikethrough' | 'code'): boolean {
-    if (!activeSlide || selectedShapeIndex === null) return run[flag]
-    const shape = activeSlide.shapes[selectedShapeIndex]
-    if (!shape || shape.kind !== 'text_box') return run[flag]
-    const textBox = shape.value as TextBoxSnapshot
-    const runs = textBox.paragraphs.flatMap((p) => p.runs)
-    return runs.length > 0 && runs.every((r) => r[flag])
-  }
-
-  /** Applies a per-run transform to every run of the selected text box and
-   *  commits it as a single text-box edit. */
-  async function applyRunFlagToAll(
-    transform: (run: RunDto) => RunDto,
-  ): Promise<void> {
-    if (selectedShapeIndex === null || !activeSlide) return
-    const shape = activeSlide.shapes[selectedShapeIndex]
-    if (!shape || shape.kind !== 'text_box') return
-    const textBox = shape.value as TextBoxSnapshot
-    if (textBox.paragraphs.every((p) => p.runs.length === 0)) return
-    const paragraphs = textBox.paragraphs.map((p) => ({
-      ...p,
-      runs: p.runs.map(transform),
-    }))
-    deck = await invoke<DeckSnapshot>('edit_text_box', {
-      slideId: activeSlide.id,
-      shapeIndex: selectedShapeIndex,
-      paragraphs,
-    })
-  }
-
-  /** Toggles superscript on the active run, or across the selected text box. */
-  async function toggleSuperscript(): Promise<void> {
-    await flushEditorDrafts()
-    const target = getTextTarget()
-    if (target) {
-      const value: VerticalAlignDto =
-        target.run.verticalAlign === 'superscript' ? 'baseline' : 'superscript'
-      deck = await invoke<DeckSnapshot>('set_run_style', {
-        slideId: target.slideId,
-        shapeIndex: target.shapeIndex,
-        paragraphIndex: target.paragraphIndex,
-        runIndex: target.runIndex,
-        verticalAlign: value,
-      })
-      return
+  async function setParagraphStyle(patch: ParagraphStylePatch): Promise<void> {
+    if (documentBusy || selectedShapeIndex === null) return
+    try {
+      await canvasEditor?.applyParagraphStyle(selectedShapeIndex, patch)
+    } catch (error) {
+      reportActionError('Could not format the paragraph', error)
     }
-    await applyVerticalAlignToAll('superscript')
   }
 
-  /** Toggles subscript on the active run, or across the selected text box. */
-  async function toggleSubscript(): Promise<void> {
-    await flushEditorDrafts()
-    const target = getTextTarget()
-    if (target) {
-      const value: VerticalAlignDto =
-        target.run.verticalAlign === 'subscript' ? 'baseline' : 'subscript'
-      deck = await invoke<DeckSnapshot>('set_run_style', {
-        slideId: target.slideId,
-        shapeIndex: target.shapeIndex,
-        paragraphIndex: target.paragraphIndex,
-        runIndex: target.runIndex,
-        verticalAlign: value,
-      })
-      return
-    }
-    await applyVerticalAlignToAll('subscript')
-  }
-
-  /** Applies a vertical-align toggle to every run of the selected text box. */
-  async function applyVerticalAlignToAll(kind: 'superscript' | 'subscript'): Promise<void> {
-    if (selectedShapeIndex === null || !activeSlide) return
-    const shape = activeSlide.shapes[selectedShapeIndex]
-    if (!shape || shape.kind !== 'text_box') return
-    const textBox = shape.value as TextBoxSnapshot
-    const runs = textBox.paragraphs.flatMap((p) => p.runs)
-    if (runs.length === 0) return
-    const value: VerticalAlignDto = runs.every((r) => r.verticalAlign === kind)
-      ? 'baseline'
-      : kind
-    await applyRunFlagToAll((run) => ({ ...run, verticalAlign: value }))
-  }
-
-  /** Applies a heading level to the active paragraph. */
-  function getParagraphTarget() {
-    const focused = getTextTarget()
-    if (focused) return focused
-    if (!activeSlide || selectedShapeIndex === null) return null
-    const shape = activeSlide.shapes[selectedShapeIndex]
-    if (shape?.kind !== 'text_box') return null
-    const paragraphIndex = activeTextTarget?.shapeIndex === selectedShapeIndex
-      ? activeTextTarget.paragraphIndex : 0
-    const paragraph = (shape.value as TextBoxSnapshot).paragraphs[paragraphIndex]
-    return paragraph ? { slideId: activeSlide.id, shapeIndex: selectedShapeIndex, paragraphIndex, paragraph } : null
-  }
-
-  async function setHeading(level: HeadingLevelDto | null): Promise<void> {
-    await flushEditorDrafts()
-    const target = getParagraphTarget()
-    if (!target) return
-    const style = {
-      ...target.paragraph.style,
-      heading: level ?? undefined,
-    }
-    deck = await invoke<DeckSnapshot>('set_paragraph_style', {
-      slideId: target.slideId,
-      shapeIndex: target.shapeIndex,
-      paragraphIndex: target.paragraphIndex,
-      style,
-    })
-  }
-
-  /** Toggles a paragraph-level boolean flag. */
-  async function toggleParagraphFlag(flag: 'blockquote' | 'codeBlock'): Promise<void> {
-    await flushEditorDrafts()
-    const target = getParagraphTarget()
-    if (!target) return
-    const style = {
-      ...target.paragraph.style,
-      [flag]: !target.paragraph.style[flag],
-    }
-    deck = await invoke<DeckSnapshot>('set_paragraph_style', {
-      slideId: target.slideId,
-      shapeIndex: target.shapeIndex,
-      paragraphIndex: target.paragraphIndex,
-      style,
-    })
-  }
-
-  /** Commits the typed stepped-code ranges (e.g. "1-3|4|5,7") to the active
-   *  code-block paragraph. An empty value clears the ranges. */
-  async function onCodeStepRangesChange(event: Event): Promise<void> {
-    await flushEditorDrafts()
-    if (!activeTextTarget || !activeSlide) return
-    const value = (event.target as HTMLInputElement).value
-    const style: ParagraphStyleDto = {
-      ...activeTextTarget.style,
-      codeStepRanges: value.trim() === '' ? undefined : value,
-    }
-    deck = await invoke<DeckSnapshot>('set_paragraph_style', {
-      slideId: activeSlide.id,
-      shapeIndex: activeTextTarget.shapeIndex,
-      paragraphIndex: activeTextTarget.paragraphIndex,
-      style,
-    })
-    activeTextTarget = { ...activeTextTarget, style }
+  function insertCellTab(): void {
+    if (documentBusy || applyingHistory || selectedShapeIndex === null) return
+    canvasEditor?.insertCellTab(selectedShapeIndex)
   }
 
   /** Opens the file picker to choose an image to insert onto the active slide. */
@@ -1012,12 +958,29 @@
     })
   }
 
+  async function toggleShapePicker(): Promise<void> {
+    if (showShapeFlyout) {
+      closeShapePicker()
+      return
+    }
+    showShapeFlyout = true
+    await tick()
+    shapePickerPopover?.querySelector<HTMLButtonElement>('button')?.focus()
+  }
+
+  function closeShapePicker(): void {
+    showShapeFlyout = false
+    shapePickerButton?.focus()
+  }
+
   /** Arms geometric creation mode; the next canvas click or drag places it. */
   async function onAddShape(geometryKind: string): Promise<void> {
     if (!activeSlide) return
     showShapeFlyout = false
     creatingTextBox = false
     creatingShapeKind = geometryKind
+    await tick()
+    shapePickerButton?.focus()
   }
 
   /** Creates the armed geometric shape at the canvas frame, if one is armed. */
@@ -1077,7 +1040,16 @@
   /** Sets the canvas selection; clears text-edit mode unless re-selecting the
    *  shape currently being edited. */
   function handleSelectShape(detail: { shapeIndex: number | null }): void {
+    if (selectedShapeIndex !== detail.shapeIndex) {
+      activeCell = null
+      canvasEditor?.clearCellFormattingTarget()
+    }
     selectedShapeIndex = detail.shapeIndex
+    if (detail.shapeIndex !== null) {
+      const kind = activeSlide?.shapes[detail.shapeIndex]?.kind
+      if (rightPanelTab === 'style' && (kind === 'text_box' || kind === 'table')) rightPanelTab = 'text'
+      else if (rightPanelTab === 'text' && kind !== 'text_box' && kind !== 'table') rightPanelTab = 'style'
+    }
     if (detail.shapeIndex === null || detail.shapeIndex !== editingShapeIndex) {
       editingShapeIndex = null
     }
@@ -1147,6 +1119,24 @@
     }
   }
 
+  const altTextDrafts = createDraftQueue<{ slideId: string; shapeIndex: number; altText: string | null }>({
+    commit: async (draft) => {
+      try {
+        await commitEditorDraft(async () => { deck = await invoke<DeckSnapshot>('update_image_alt_text', draft) })
+      } catch (error) {
+        reportActionError('Could not update the image description', error)
+        throw error
+      }
+    },
+    onChange: (dirty) => { altTextDraftDirty = dirty; altTextDraftRevision += 1 },
+  })
+
+  function imageDescriptionDraft(key: string, original: string | null | undefined): string {
+    void altTextDraftRevision
+    const pending = altTextDrafts.peek(key)
+    return pending ? pending.altText ?? '' : original ?? ''
+  }
+
   /** Updates one position or size field through the existing transform command. */
   function updateSelectedFrame(
     field: 'x' | 'y' | 'width' | 'height',
@@ -1187,6 +1177,8 @@
   async function deleteSelectedShape(): Promise<void> {
     await flushEditorDrafts()
     if (selectedShapeIndex === null || !activeSlide) return
+    canvasEditor?.clearCellFormattingTarget()
+    activeCell = null
     deck = await invoke<DeckSnapshot>('delete_shape', {
       slideId: activeSlide.id,
       shapeIndex: selectedShapeIndex,
@@ -1197,14 +1189,11 @@
 
   /** Re-applies the most recently undone edit. */
   async function onRedo(): Promise<void> {
-    const selectedSlideId = activeSlide?.id
-    await flushEditorDrafts()
-    deck = await invoke<DeckSnapshot>('redo')
-    retainSlideSelection(selectedSlideId)
+    await applyHistory('redo')
   }
 
   /** Keep the same slide selected when undo or reordering changes its index. */
-  function retainSlideSelection(slideId?: string): void {
+  function retainSlideSelection(slideId?: string, keepCell = false): void {
     const index = deck?.slides.findIndex((slide) => slide.id === slideId) ?? -1
     activeIndex = index >= 0 ? index : Math.max(0, Math.min(activeIndex, (deck?.slides.length ?? 1) - 1))
     // Reordering across a collapsed section must not hide the active slide.
@@ -1218,7 +1207,10 @@
       expanded.delete(section.id)
       collapsedSections = expanded
     }
-    activeCell = null
+    if (!keepCell) {
+      canvasEditor?.clearCellFormattingTarget()
+      activeCell = null
+    }
     activeChart = null
     a11ySelectedShapeIndex = null
     if (!slideId || index < 0) {
@@ -1239,6 +1231,24 @@
       retainSlideSelection(slideId)
     } catch (error) {
       reportActionError('Could not move the slide', error)
+    } finally {
+      documentBusy = false
+    }
+  }
+
+  async function duplicateActiveSlide(): Promise<void> {
+    if (documentBusy || !activeSlide) return
+    const slideId = activeSlide.id
+    documentBusy = true
+    try {
+      await flushEditorDrafts()
+      deck = await invoke<DeckSnapshot>('duplicate_slide', { slideId })
+      const sourceIndex = deck.slides.findIndex((slide) => slide.id === slideId)
+      selectedShapeIndex = null
+      editingShapeIndex = null
+      retainSlideSelection(deck.slides[sourceIndex + 1]?.id)
+    } catch (error) {
+      reportActionError('Could not duplicate the slide', error)
     } finally {
       documentBusy = false
     }
@@ -1316,8 +1326,13 @@
    *  edit mode so the user can start typing immediately. */
   async function onCanvasClickCreateTextBox(event: MouseEvent): Promise<void> {
     const frame = textBoxFrameFromClick(event)
+    if (!frame) return
+    await placeTextBox(frame)
+  }
+
+  async function placeTextBox(frame: { x: number; y: number; w: number; h: number }): Promise<void> {
     creatingTextBox = false
-    if (!frame || !activeSlide) return
+    if (!activeSlide) return
     try {
       deck = await invoke<DeckSnapshot>('add_text_box', {
         slideId: activeSlide.id,
@@ -1329,6 +1344,7 @@
       const newIndex = (deck?.slides[activeIndex]?.shapes.length ?? 0) - 1
       selectedShapeIndex = newIndex
       editingShapeIndex = newIndex
+      if (rightPanelTab === 'style') rightPanelTab = 'text'
       await tick()
       const ta = document.querySelector<HTMLTextAreaElement>(
         `textarea.text-box[data-shape-index="${newIndex}"]`,
@@ -1356,10 +1372,10 @@
         void onSave(true)
         break
       case 'menu_undo':
-        void onUndo()
+        handleTextHistory('undo')
         break
       case 'menu_redo':
-        void onRedo()
+        handleTextHistory('redo')
         break
       case 'menu_new_slide':
         void onNewSlide()
@@ -1383,13 +1399,13 @@
         if (deck) showComments = !showComments
         break
       case 'menu_bold':
-        void toggleRunFlag('bold')
+        runNativeTextFormat('bold')
         break
       case 'menu_italic':
-        void toggleRunFlag('italic')
+        runNativeTextFormat('italic')
         break
       case 'menu_underline':
-        void toggleRunFlag('underline')
+        runNativeTextFormat('underline')
         break
       case 'menu_present':
         void onStartPresenter()
@@ -1402,6 +1418,9 @@
         break
       case 'menu_export_pdf':
         void onExportPdf()
+        break
+      case 'menu_export_odp':
+        void onExportOdp()
         break
       case 'menu_find':
         findReplaceMode = 'find'
@@ -1463,6 +1482,7 @@
     row: number
     col: number
     text: string
+    richText: ParagraphDto[]
   }): Promise<void> {
     try {
       await commitEditorDraft(async () => {
@@ -1483,6 +1503,7 @@
   async function onInsertRow(): Promise<void> {
     await flushEditorDrafts()
     if (!activeSlide || !activeCell) return
+    canvasEditor?.clearCellFormattingTarget()
     deck = await invoke<DeckSnapshot>('insert_row', {
       slideId: activeSlide.id,
       shapeIndex: activeCell.shapeIndex,
@@ -1494,6 +1515,7 @@
   async function onInsertColumn(): Promise<void> {
     await flushEditorDrafts()
     if (!activeSlide || !activeCell) return
+    canvasEditor?.clearCellFormattingTarget()
     deck = await invoke<DeckSnapshot>('insert_column', {
       slideId: activeSlide.id,
       shapeIndex: activeCell.shapeIndex,
@@ -1505,22 +1527,26 @@
   async function onDeleteRow(): Promise<void> {
     await flushEditorDrafts()
     if (!activeSlide || !activeCell) return
+    canvasEditor?.clearCellFormattingTarget()
     deck = await invoke<DeckSnapshot>('delete_row', {
       slideId: activeSlide.id,
       shapeIndex: activeCell.shapeIndex,
       index: activeCell.row,
     })
+    activeCell = null
   }
 
   /** Deletes the focused cell's column. */
   async function onDeleteColumn(): Promise<void> {
     await flushEditorDrafts()
     if (!activeSlide || !activeCell) return
+    canvasEditor?.clearCellFormattingTarget()
     deck = await invoke<DeckSnapshot>('delete_column', {
       slideId: activeSlide.id,
       shapeIndex: activeCell.shapeIndex,
       index: activeCell.col,
     })
+    activeCell = null
   }
 
   /** Appends a chart of the given type to the active slide. */
@@ -1605,6 +1631,8 @@
       reportActionError('Could not save the current slide edits', error)
       return
     }
+    canvasEditor?.clearCellFormattingTarget()
+    activeCell = null
     activeIndex = index
     a11ySelectedShapeIndex = null
     selectedShapeIndex = null
@@ -1674,32 +1702,19 @@
   /** Enables rich-text notes, seeded from the slide's plain notes. */
   async function handleEnableRichNotes(): Promise<void> {
     if (!activeSlide) return
-    const seed: ParagraphDto[] =
-      activeSlide.notes && activeSlide.notes.length > 0
-        ? [
-            {
-              runs: [
-                {
-                  text: activeSlide.notes,
-                  bold: false,
-                  italic: false,
-                  underline: false,
-                  strikethrough: false,
-                  verticalAlign: 'baseline',
-                  code: false,
-                },
-              ],
-              listStyle: 'none',
-              style: { blockquote: false, codeBlock: false, indentLevel: 0 },
-            },
-          ]
-        : [
-            {
-              runs: [],
-              listStyle: 'none',
-              style: { blockquote: false, codeBlock: false, indentLevel: 0 },
-            },
-          ]
+    const seed: ParagraphDto[] = activeSlide.notes.split(/\r\n?|\n/).map((text) => ({
+      runs: [{
+        text,
+        bold: false,
+        italic: false,
+        underline: false,
+        strikethrough: false,
+        verticalAlign: 'baseline',
+        code: false,
+      }],
+      listStyle: 'none',
+      style: { blockquote: false, codeBlock: false, indentLevel: 0 },
+    }))
     await handleSetRichNotes(seed)
   }
 
@@ -1746,13 +1761,31 @@
 
   /** Global keyboard shortcuts for the editor window. */
   function handleGlobalKey(event: KeyboardEvent): void {
-    if (documentBusy) return
+    if (documentBusy || event.defaultPrevented || event.isComposing || (event.ctrlKey && event.altKey)) return
     const mod = event.metaKey || event.ctrlKey
     const target = event.target as HTMLElement | null
     const typing =
       target instanceof HTMLInputElement ||
       target instanceof HTMLTextAreaElement ||
       (target?.isContentEditable ?? false)
+
+    if (showShapeFlyout && event.key === 'Escape') {
+      event.preventDefault()
+      closeShapePicker()
+      return
+    }
+
+    if ((creatingTextBox || creatingShapeKind) && event.key === 'Enter' && !typing && !mod && !event.altKey && (target === textBoxButton || target === shapePickerButton || target === document.body)) {
+      event.preventDefault()
+      if (creatingTextBox) {
+        const slideW = slideSize?.widthEmu ?? 12_192_000
+        const slideH = slideSize?.heightEmu ?? 6_858_000
+        void placeTextBox({ x: Math.max(0, (slideW - TEXT_BOX_DEFAULT_W_EMU) / 2), y: Math.max(0, (slideH - TEXT_BOX_DEFAULT_H_EMU) / 2), w: TEXT_BOX_DEFAULT_W_EMU, h: TEXT_BOX_DEFAULT_H_EMU })
+      } else {
+        void onPlaceShape(null)
+      }
+      return
+    }
 
     if ((creatingTextBox || creatingShapeKind) && event.key === 'Escape') {
       event.preventDefault()
@@ -1775,7 +1808,7 @@
     } else if (!mod && !typing && (event.key === 'c' || event.key === 'C')) {
       event.preventDefault()
       showComments = !showComments
-    } else if (!typing && selectedShapeIndex !== null) {
+    } else if (!mod && !event.altKey && !typing && !target?.closest('button, select, [role=tab]') && selectedShapeIndex !== null) {
       // OOXML uses 9,525 EMU per CSS pixel. A 1/10 EMU nudge is invisible;
       // retain the familiar one-pixel and ten-pixel keyboard increments.
       const step = (event.shiftKey ? 10 : 1) * EMU_PER_CSS_PIXEL
@@ -1808,8 +1841,8 @@
     <header class="document-header">
       <span class="app-mark" aria-label="900Slides">900<span>Slides</span></span>
       <div class="document-heading">
-        <strong title={documentStatus.path ?? documentName}>{documentName}</strong>
-        <span class:unsaved={hasUnsavedChanges} role="status">{documentBusy ? 'Working…' : hasUnsavedChanges ? 'Unsaved changes' : documentStatus.path ? 'Saved to this computer' : 'New presentation · not saved yet'}</span>
+        <strong title={documentPath ?? documentName}>{documentName}</strong>
+        <span class:unsaved={hasUnsavedChanges} role="status">{documentBusy ? 'Working…' : documentStatus.importSource && !documentStatus.path ? 'Unsaved import · Save as PPTX' : hasUnsavedChanges ? 'Unsaved changes' : documentStatus.path ? 'Saved to this computer' : 'New presentation · not saved yet'}</span>
       </div>
       <nav class="document-actions" aria-label="Document actions">
         <button type="button" onclick={openTemplatePicker} disabled={documentBusy}>New</button>
@@ -1850,10 +1883,11 @@
         <button
           class="tb-btn"
           class:active={creatingTextBox}
+          bind:this={textBoxButton}
           onclick={enterCreateTextBox}
           type="button"
           disabled={!deck || !activeSlide}
-          title="Text box — then click the slide to place it"
+          title="Text box — click the slide or press Enter to place it; Escape cancels"
           aria-label="Text box"
           aria-pressed={creatingTextBox}
         >
@@ -1862,24 +1896,27 @@
         <span class="shape-picker-wrap">
           <button
             class="tb-btn"
+            bind:this={shapePickerButton}
             class:active={showShapeFlyout}
-            onclick={() => (showShapeFlyout = !showShapeFlyout)}
+            onclick={toggleShapePicker}
             type="button"
             disabled={!deck || !activeSlide}
             title="Shapes"
             aria-label="Shapes"
             aria-expanded={showShapeFlyout}
+            aria-haspopup="dialog"
           >
             <svg viewBox="0 0 24 24"><path d="M4 17l4-8 4 8z"></path><rect x="13" y="9" width="7" height="7" rx="1"></rect></svg>
           </button>
           {#if showShapeFlyout}
             <button
               class="picker-backdrop"
-              onclick={() => (showShapeFlyout = false)}
+              onclick={closeShapePicker}
               type="button"
+              tabindex="-1"
               aria-label="Close shape picker"
             ></button>
-            <div class="shape-picker-popover">
+            <div class="shape-picker-popover" bind:this={shapePickerPopover}>
               <ShapePicker onPick={(kind) => onAddShape(kind)} />
             </div>
           {/if}
@@ -1976,9 +2013,9 @@
 
       <!-- Right group: Bold | Italic | Underline | separator | Present | Export | Help -->
       <span class="tb-group">
-        <button class="tb-btn tb-text" onclick={() => toggleRunFlag('bold')} type="button" title="Bold (Cmd/Ctrl+B)" aria-label="Bold"><strong>B</strong></button>
-        <button class="tb-btn tb-text" onclick={() => toggleRunFlag('italic')} type="button" title="Italic (Cmd/Ctrl+I)" aria-label="Italic"><em>I</em></button>
-        <button class="tb-btn tb-text" onclick={() => toggleRunFlag('underline')} type="button" title="Underline (Cmd/Ctrl+U)" aria-label="Underline"><u>U</u></button>
+        <button class="tb-btn tb-text" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('bold')} aria-pressed={textFormatting?.bold ?? false} disabled={!textFormatting} type="button" title="Bold (Cmd/Ctrl+B)" aria-label="Bold"><strong>B</strong></button>
+        <button class="tb-btn tb-text" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('italic')} aria-pressed={textFormatting?.italic ?? false} disabled={!textFormatting} type="button" title="Italic (Cmd/Ctrl+I)" aria-label="Italic"><em>I</em></button>
+        <button class="tb-btn tb-text" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('underline')} aria-pressed={textFormatting?.underline ?? false} disabled={!textFormatting} type="button" title="Underline (Cmd/Ctrl+U)" aria-label="Underline"><u>U</u></button>
         <span class="tb-sep"></span>
         <button class="tb-btn" onclick={onStartPresenter} type="button" disabled={!deck} title="Present (Cmd/Ctrl+Enter)" aria-label="Present">
           <svg viewBox="0 0 24 24"><path d="M5 4l13 8-13 8z" fill="currentColor" stroke="none"></path></svg>
@@ -1986,31 +2023,37 @@
         <span class="export-picker-wrap">
           <button
             class="tb-btn"
-            onclick={() => (showExportMenu = !showExportMenu)}
+            bind:this={exportButton}
+            onclick={toggleExportMenu}
             type="button"
             disabled={!deck || exporting !== ''}
             title="Export"
             aria-label="Export"
             aria-expanded={showExportMenu}
+            aria-haspopup="menu"
           >
             <svg viewBox="0 0 24 24"><path d="M12 3v11"></path><path d="M8 10l4 4 4-4"></path><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path></svg>
           </button>
           {#if showExportMenu}
             <button
               class="picker-backdrop"
-              onclick={() => (showExportMenu = false)}
+              onclick={closeExportMenu}
               type="button"
+              tabindex="-1"
               aria-label="Close export menu"
             ></button>
-            <div class="export-dropdown" role="menu" aria-label="Export format">
-              <button onclick={onExportSvg} type="button" role="menuitem" title="Current slide as SVG">
+            <div class="export-dropdown" role="menu" aria-label="Export format" tabindex="-1" bind:this={exportMenu} onkeydown={handleExportMenuKey}>
+              <button onclick={onExportSvg} type="button" role="menuitem" tabindex="-1" title="Current slide as SVG">
                 SVG (current slide)
               </button>
-              <button onclick={onExportPng} type="button" role="menuitem" title="Current slide as 2x PNG">
+              <button onclick={onExportPng} type="button" role="menuitem" tabindex="-1" title="Current slide as 2x PNG">
                 PNG (current slide, 2x)
               </button>
-              <button onclick={onExportPdf} type="button" role="menuitem" title="Entire deck as PDF">
+              <button onclick={onExportPdf} type="button" role="menuitem" tabindex="-1" title="Entire deck as PDF">
                 PDF (entire deck)
+              </button>
+              <button onclick={onExportOdp} type="button" role="menuitem" tabindex="-1" title="Entire deck as ODP">
+                ODP (entire deck)
               </button>
             </div>
           {/if}
@@ -2029,19 +2072,23 @@
     <!-- Secondary format bar: advanced text formatting, table ops, deck tools. -->
     <div class="format-bar" role="toolbar" aria-label="Formatting" inert={documentBusy}>
       <span class="tb-group">
-        <button class="tb-btn tb-text" onclick={() => toggleRunFlag('strikethrough')} type="button" title="Strikethrough" aria-label="Strikethrough"><s>S</s></button>
-        <button class="tb-btn tb-text" onclick={toggleSuperscript} type="button" title="Superscript" aria-label="Superscript">x<sup>2</sup></button>
-        <button class="tb-btn tb-text" onclick={toggleSubscript} type="button" title="Subscript" aria-label="Subscript">x<sub>2</sub></button>
-        <button class="tb-btn tb-text" onclick={() => toggleRunFlag('code')} type="button" title="Inline code" aria-label="Inline code">&lt;/&gt;</button>
+        <button class="tb-btn tb-text" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('strikethrough')} aria-pressed={textFormatting?.strikethrough ?? false} disabled={!textFormatting} type="button" title="Strikethrough" aria-label="Strikethrough"><s>S</s></button>
+        <button class="tb-btn tb-text" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('superscript')} aria-pressed={textFormatting?.superscript ?? false} disabled={!textFormatting} type="button" title="Superscript" aria-label="Superscript">x<sup>2</sup></button>
+        <button class="tb-btn tb-text" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('subscript')} aria-pressed={textFormatting?.subscript ?? false} disabled={!textFormatting} type="button" title="Subscript" aria-label="Subscript">x<sub>2</sub></button>
+        <button class="tb-btn tb-text" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('code')} aria-pressed={textFormatting?.code ?? false} disabled={!textFormatting} type="button" title="Inline code" aria-label="Inline code">&lt;/&gt;</button>
         <select
           class="tb-select"
+          value={textFormatting?.heading ?? 'paragraph'}
+          disabled={!textFormatting}
+          onpointerdown={captureRange}
           onchange={(event) => {
-            const value = (event.target as HTMLSelectElement).value
-            setHeading(value === 'paragraph' ? null : (value as HeadingLevelDto))
+            const value = event.currentTarget.value
+            void setParagraphStyle({ heading: value === 'paragraph' ? undefined : value as HeadingLevelDto })
           }}
           title="Heading level"
           aria-label="Heading level"
         >
+          {#if textFormatting?.heading === 'mixed'}<option value="mixed" disabled>Mixed</option>{/if}
           <option value="paragraph">Paragraph</option>
           <option value="h1">Heading 1</option>
           <option value="h2">Heading 2</option>
@@ -2050,21 +2097,24 @@
           <option value="h5">Heading 5</option>
           <option value="h6">Heading 6</option>
         </select>
-        <button class="tb-btn" onclick={() => toggleParagraphFlag('blockquote')} type="button" title="Blockquote" aria-label="Blockquote">
+        <button class="tb-btn" onpointerdown={keepTextSelection} disabled={!textFormatting} aria-pressed={textFormatting?.blockquote ?? false} onclick={() => setParagraphStyle({ blockquote: textFormatting?.blockquote !== true })} type="button" title="Blockquote" aria-label="Blockquote">
           <svg viewBox="0 0 24 24"><path d="M4 7v6h5l-2 4M13 7v6h5l-2 4" fill="none"></path></svg>
         </button>
-        <button class="tb-btn" onclick={() => toggleParagraphFlag('codeBlock')} type="button" title="Code block" aria-label="Code block">
+        <button class="tb-btn" onpointerdown={keepTextSelection} disabled={!textFormatting} aria-pressed={textFormatting?.codeBlock ?? false} onclick={() => setParagraphStyle({ codeBlock: textFormatting?.codeBlock !== true })} type="button" title="Code block" aria-label="Code block">
           <svg viewBox="0 0 24 24"><path d="M9 9l-4 3 4 3M15 9l4 3-4 3"></path></svg>
         </button>
-        {#if activeTextTarget?.style.codeBlock}
+        {#if textFormatting?.codeBlock === true}
+          {@const steps = textFormatting.codeStepRanges}
           <input
-            bind:this={codeStepsInput}
             class="code-steps-input"
             type="text"
-            value={activeTextTarget.style.codeStepRanges ?? ''}
-            placeholder="Steps: 1-3|4|5,7"
+            aria-label="Stepped code ranges"
+            value={steps === 'mixed' ? '' : steps ?? ''}
+            placeholder={steps === 'mixed' ? 'Mixed' : 'Steps: 1-3|4|5,7'}
             title="Stepped code ranges (pipe = next step, comma = same step, e.g. 1-3|4|5,7)"
-            onchange={onCodeStepRangesChange}
+            onpointerdown={captureRange}
+            onkeydown={(event) => finishInspectorInput(event, steps === 'mixed' ? '' : steps ?? '')}
+            onchange={(event) => setParagraphStyle({ codeStepRanges: event.currentTarget.value.trim() || undefined })}
           />
         {/if}
       </span>
@@ -2168,11 +2218,11 @@
     {/if}
 
     {#if showWarnings && warnings.length > 0}
-      <div class="banner" role="alert">
-        <strong>Warnings:</strong>
+      <div class="banner warning-banner" role="alert">
+        <strong>{documentStatus.importSource ? 'ODP import warnings' : 'Presentation warnings'}</strong>
         <ul>
           {#each warnings as warning}
-            <li>{warning.slideId}: {warning.message}</li>
+            <li>{warningText(warning)}</li>
           {/each}
         </ul>
         <button onclick={() => (showWarnings = false)} type="button">Dismiss</button>
@@ -2191,6 +2241,8 @@
               aria-label="Move selected slide up" title="Move selected slide up">↑ Up</button>
             <button type="button" onclick={() => moveActiveSlide(1)} disabled={activeIndex >= deck.slides.length - 1 || documentBusy}
               aria-label="Move selected slide down" title="Move selected slide down">↓ Down</button>
+            <button type="button" onclick={duplicateActiveSlide} disabled={!activeSlide || documentBusy}
+              aria-label="Duplicate selected slide" title="Duplicate selected slide">Duplicate</button>
             <button class="delete-slide" type="button" onclick={deleteActiveSlide} disabled={deck.slides.length <= 1 || documentBusy}
               aria-label="Delete selected slide" title={deck.slides.length <= 1 ? 'Keep at least one slide' : 'Delete selected slide (can be undone)'}>Delete</button>
           </div>
@@ -2223,6 +2275,7 @@
                 <span class="slide-number" aria-hidden="true">{index + 1}</span>
                 <SlideThumbnail
                   {slide}
+                  slideNumber={index + 1}
                   deckRenderKey={thumbnailDeckKey}
                   aspectRatio={thumbnailAspectRatio}
                   selected={index === activeIndex}
@@ -2260,6 +2313,7 @@
         {/if}
       </aside>
 
+      <div class="sr-only" role="status">{creatingTextBox ? "Text box selected. Click the slide or press Enter to place it. Press Escape to cancel." : creatingShapeKind ? "Shape selected. Click or drag on the slide, or press Enter to place it. Press Escape to cancel." : ""}</div>
       <main
         class="canvas-area"
         class:text-box-mode={creatingTextBox}
@@ -2272,7 +2326,7 @@
             bind:this={canvasEditor}
             onDraftChange={(dirty) => (canvasDraftDirty = dirty)}
             slide={activeSlide}
-            background={deck.theme.background}
+            background={activeSlide.background ?? deck.theme.background}
             bodyFont={deck.theme.bodyFont}
             headingFont={deck.theme.headingFont}
             media={deck.media}
@@ -2287,6 +2341,8 @@
             onPlaceTextBox={onCanvasClickCreateTextBox}
             {onPlaceShape}
             onEditTextBox={handleTextEdit}
+            onTextHistory={handleTextHistory}
+            lockCellEditing={applyingHistory}
             onSetCellText={handleSetCellText}
             onCellFocus={handleCellFocus}
             onEditChart={handleEditChart}
@@ -2314,13 +2370,16 @@
       </main>
 
       <aside class="right-panel" class:inspector-hidden={!showInspector} aria-label="Inspector, notes and animation">
-        <div class="tab-bar" role="tablist">
+        <div class="tab-bar" role="tablist" aria-label="Inspector panels" tabindex="-1" onkeydown={handleInspectorTabKey}>
           <button
             class="tab"
             class:active={rightPanelTab === 'style'}
             onclick={() => selectInspectorTab('style')}
             type="button"
             role="tab"
+            id="inspector-tab-style"
+            aria-controls="inspector-panel-style"
+            tabindex={rightPanelTab === 'style' ? 0 : -1}
             aria-selected={rightPanelTab === 'style'}
           >
             Style
@@ -2331,6 +2390,9 @@
             onclick={() => selectInspectorTab('text')}
             type="button"
             role="tab"
+            id="inspector-tab-text"
+            aria-controls="inspector-panel-text"
+            tabindex={rightPanelTab === 'text' ? 0 : -1}
             aria-selected={rightPanelTab === 'text'}
           >
             Text
@@ -2341,6 +2403,9 @@
             onclick={() => selectInspectorTab('arrange')}
             type="button"
             role="tab"
+            id="inspector-tab-arrange"
+            aria-controls="inspector-panel-arrange"
+            tabindex={rightPanelTab === 'arrange' ? 0 : -1}
             aria-selected={rightPanelTab === 'arrange'}
           >
             Arrange
@@ -2351,6 +2416,9 @@
             onclick={() => selectInspectorTab('notes')}
             type="button"
             role="tab"
+            id="inspector-tab-notes"
+            aria-controls="inspector-panel-notes"
+            tabindex={rightPanelTab === 'notes' ? 0 : -1}
             aria-selected={rightPanelTab === 'notes'}
           >
             Notes
@@ -2361,6 +2429,9 @@
             onclick={() => selectInspectorTab('animation')}
             type="button"
             role="tab"
+            id="inspector-tab-animation"
+            aria-controls="inspector-panel-animation"
+            tabindex={rightPanelTab === 'animation' ? 0 : -1}
             aria-selected={rightPanelTab === 'animation'}
           >
             Animation
@@ -2368,7 +2439,22 @@
         </div>
 
         {#if rightPanelTab === 'style'}
-          <div class="panel-content" role="tabpanel">
+          <div class="panel-content" role="tabpanel" id="inspector-panel-style" aria-labelledby="inspector-tab-style" tabindex="0">
+            {#if selectedShapeIndex !== null && activeSlide?.shapes[selectedShapeIndex]?.kind === 'image'}
+              {@const image = activeSlide.shapes[selectedShapeIndex].value as ImageShapeSnapshot}
+              {@const slideId = activeSlide.id}
+              {@const shapeIndex = selectedShapeIndex}
+              {@const draftKey = `${slideId}:${shapeIndex}`}
+              <div class="section">
+                <h3>Image accessibility</h3>
+                <label class="field">Image description
+                  <input type="text" value={imageDescriptionDraft(draftKey, image.altText)} oninput={(event) => {
+                    const value = (event.target as HTMLInputElement).value
+                    altTextDrafts.set(draftKey, { slideId, shapeIndex, altText: value.trim() ? value : null })
+                  }} />
+                </label>
+              </div>
+            {/if}
             {#if selectedGeometric}
               <div class="section">
                 <h3>Shape style</h3>
@@ -2479,24 +2565,113 @@
             {/if}
           </div>
         {:else if rightPanelTab === 'text'}
-          <div class="panel-content" role="tabpanel">
-            {#if selectedShapeIndex !== null && activeSlide?.shapes[selectedShapeIndex]?.kind === 'text_box'}
+          <div class="panel-content" role="tabpanel" id="inspector-panel-text" aria-labelledby="inspector-tab-text" tabindex="0">
+            {#if selectedShapeIndex !== null && (activeSlide?.shapes[selectedShapeIndex]?.kind === 'text_box' ||
+                (activeSlide?.shapes[selectedShapeIndex]?.kind === 'table' && activeCell?.shapeIndex === selectedShapeIndex))}
               <div class="section">
                 <h3>Text formatting</h3>
-                <div class="inspector-actions">
-                  <button class="tb-btn tb-text" type="button" onclick={() => toggleRunFlag('bold')}>B</button>
-                  <button class="tb-btn tb-text" type="button" onclick={() => toggleRunFlag('italic')}><em>I</em></button>
-                  <button class="tb-btn tb-text" type="button" onclick={() => toggleRunFlag('underline')}><u>U</u></button>
-                  <button class="tb-btn tb-text" type="button" onclick={() => toggleRunFlag('strikethrough')}><s>S</s></button>
+                <div class="font-row">
+                  <label class="field">Font
+                    <select aria-label="Font family" value={textFormatting?.fontFamily ?? ''}
+                      disabled={!textFormatting} onpointerdown={captureRange}
+                      onchange={(event) => setRunStyle({ fontFamily: event.currentTarget.value || undefined })}>
+                      {#if textFormatting?.fontFamily === 'mixed'}<option value="mixed" disabled>Mixed</option>{/if}
+                      <option value="">Theme font</option>
+                      {#each familyChoices as family}
+                        <option value={family}>{family}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label class="field">Size (pt)
+                    <input type="number" aria-label="Font size in points" title="Clear to use automatic sizing"
+                      min="1" max="400" step="any" value={fontPoints} disabled={!textFormatting}
+                      placeholder={textFormatting?.fontSize === 'mixed' ? 'Mixed' : 'Auto'}
+                      onpointerdown={captureRange}
+                      onchange={(event) => changePointSize(event.currentTarget)}
+                      onkeydown={(event) => finishInspectorInput(event, String(fontPoints))} />
+                  </label>
                 </div>
-                <p class="helper-copy">Double-click the box to edit its text. These controls apply to the active run while editing, or to the selected text box otherwise.</p>
+                <div class="inspector-actions">
+                  <button class="tb-btn tb-text" type="button" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('bold')} aria-pressed={textFormatting?.bold ?? false} disabled={!textFormatting} aria-label="Bold">B</button>
+                  <button class="tb-btn tb-text" type="button" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('italic')} aria-pressed={textFormatting?.italic ?? false} disabled={!textFormatting} aria-label="Italic"><em>I</em></button>
+                  <button class="tb-btn tb-text" type="button" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('underline')} aria-pressed={textFormatting?.underline ?? false} disabled={!textFormatting} aria-label="Underline"><u>U</u></button>
+                  <button class="tb-btn tb-text" type="button" onpointerdown={keepTextSelection} onclick={() => toggleRunFormat('strikethrough')} aria-pressed={textFormatting?.strikethrough ?? false} disabled={!textFormatting} aria-label="Strikethrough"><s>S</s></button>
+                </div>
+                <div class="inspector-actions text-color">
+                  <input type="color" aria-label="Text color" title="Choose text color" disabled={!textFormatting}
+                    value={textColor ?? '#000000'} onpointerdown={captureRange}
+                    onchange={(event) => setRunStyle({ color: colorFromHex(event.currentTarget.value) })} />
+                  <input class="hex" type="text" aria-label="Text color hex" spellcheck="false"
+                    value={textColor ?? ''} disabled={!textFormatting} maxlength="7"
+                    placeholder={textFormatting?.color === 'mixed' ? 'Mixed' : 'Auto'}
+                    onpointerdown={captureRange}
+                    onchange={(event) => {
+                      const input = event.currentTarget
+                      const hex = input.value.trim().replace(/^#/, '')
+                      if (!hex || /^[0-9a-f]{6}$/i.test(hex)) {
+                        void setRunStyle({ color: hex ? colorFromHex(hex) : undefined })
+                      } else {
+                        input.value = textColor ?? ''
+                        actionError = 'Enter a six-digit text color such as #2463AB.'
+                      }
+                    }}
+                    onkeydown={(event) => finishInspectorInput(event, textColor ?? '')} />
+                  <button class="tb-btn" type="button" aria-label="Automatic text color" disabled={!textFormatting}
+                    onpointerdown={keepTextSelection} onclick={() => setRunStyle({ color: undefined })}>Auto</button>
+                </div>
               </div>
+              <div class="section">
+                <h3>Paragraph</h3>
+                <div class="inspector-actions paragraphs">
+                  {#each alignments as alignment}
+                    <button class="tb-btn" type="button" disabled={!textFormatting}
+                      aria-label={`Align ${alignment}`} onpointerdown={keepTextSelection}
+                      aria-pressed={textFormatting?.alignment === 'mixed' ? 'mixed' : textFormatting?.alignment === alignment}
+                      onclick={() => setParagraphStyle({ alignment })}>
+                      {alignment === 'left' ? 'Left' : alignment === 'center' ? 'Center' : 'Right'}
+                    </button>
+                  {/each}
+                </div>
+                <div class="inspector-actions paragraphs">
+                  <button class="tb-btn" type="button" disabled={!textFormatting} onpointerdown={keepTextSelection}
+                    aria-pressed={textFormatting?.listStyle === 'mixed' ? 'mixed' : textFormatting?.listStyle === 'unordered'}
+                    onclick={() => setParagraphStyle({ listStyle: textFormatting?.listStyle === 'unordered' ? 'none' : 'unordered' })}>Bullets</button>
+                  <button class="tb-btn" type="button" disabled={!textFormatting} onpointerdown={keepTextSelection}
+                    aria-pressed={textFormatting?.listStyle === 'mixed' ? 'mixed' : textFormatting?.listStyle === 'ordered'}
+                    onclick={() => setParagraphStyle({ listStyle: textFormatting?.listStyle === 'ordered' ? 'none' : 'ordered' })}>Numbering</button>
+                </div>
+                <div class="inspector-actions paragraphs">
+                  <button class="tb-btn" type="button" disabled={!textFormatting || textFormatting.indentLevel === 0}
+                    onpointerdown={keepTextSelection} aria-label="Decrease indent"
+                    onclick={() => setParagraphStyle({ indentDelta: -1 })}>− Indent</button>
+                  <button class="tb-btn" type="button" disabled={!textFormatting || textFormatting.indentLevel === 8}
+                    onpointerdown={keepTextSelection} aria-label="Increase indent"
+                    onclick={() => setParagraphStyle({ indentDelta: 1 })}>+ Indent</button>
+                </div>
+                <p class="helper-copy">
+                  {#if activeSlide?.shapes[selectedShapeIndex]?.kind === 'table'}
+                    Highlight text in a cell to format it. At the caret, text styles apply as you type. Press Esc to preview.
+                  {:else}
+                    Select a box to format it all, or highlight text inside it. At the caret, text styles apply as you type. Press Esc in the box to preview.
+                  {/if}
+                </p>
+              </div>
+              {#if activeSlide?.shapes[selectedShapeIndex]?.kind === 'table'}
+                <div class="section">
+                  <TableParagraphControls
+                    formatting={applyingHistory ? undefined : textFormatting}
+                    onCapture={captureRange}
+                    onPatch={setParagraphStyle}
+                    onInsertTab={insertCellTab}
+                  />
+                </div>
+              {/if}
             {:else}
-              <p class="placeholder">Select a text box to format its text.</p>
+              <p class="placeholder">Select a text box or focus a table cell to format its text.</p>
             {/if}
           </div>
         {:else if rightPanelTab === 'arrange'}
-          <div class="panel-content" role="tabpanel">
+          <div class="panel-content" role="tabpanel" id="inspector-panel-arrange" aria-labelledby="inspector-tab-arrange" tabindex="0">
             {#if selectedShapeFrame}
               <div class="section">
                 <h3>Position and size</h3>
@@ -2513,7 +2688,7 @@
             {/if}
           </div>
         {:else if rightPanelTab === 'notes'}
-          <div class="panel-content" role="tabpanel">
+          <div class="panel-content" role="tabpanel" id="inspector-panel-notes" aria-labelledby="inspector-tab-notes" tabindex="0">
             {#if activeRichNotes}
               <RichNotesEditor
                 bind:this={notesEditor}
@@ -2539,7 +2714,7 @@
             {/if}
           </div>
         {:else}
-          <div class="panel-content" role="tabpanel">
+          <div class="panel-content" role="tabpanel" id="inspector-panel-animation" aria-labelledby="inspector-tab-animation" tabindex="0">
             <div class="section">
               <h3>Layout</h3>
               {#if deckLayouts.length > 0}
@@ -2609,7 +2784,11 @@
     </footer>
 
     {#if savePrompt}
-      <SaveChangesDialog name={documentName} action={savePrompt.action} onChoose={chooseSaveAction} />
+      <SaveChangesDialog name={documentName} action={savePrompt.action} conflict={savePrompt.conflict} onChoose={chooseSaveAction} />
+    {/if}
+
+    {#if exportPrompt}
+      <ExportWarningsDialog title={exportPrompt.title} warnings={exportPrompt.warnings} onChoose={chooseExport} />
     {/if}
 
     {#if showRecovery}
@@ -2741,6 +2920,7 @@
   .slide-start p { font-size: .78rem; line-height: 1.5; color: #6d7b8f; max-width: 24rem; margin: 0 auto 1.1rem; }
   .slide-start > div { display: flex; gap: .5rem; justify-content: center; flex-wrap: wrap; }
   :global(button:focus-visible), :global(select:focus-visible), :global(input:focus-visible) { outline: 2px solid #3077d0; outline-offset: 2px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   .toolbar {
     display: flex;
     align-items: center;
@@ -2792,10 +2972,15 @@
     opacity: 0.4;
     cursor: default;
   }
-  .tb-btn.active {
+  .tb-btn.active,
+  .tb-btn[aria-pressed='true'] {
     background: #0070c0;
     border-color: #0070c0;
     color: #fff;
+  }
+  .tb-btn[aria-pressed='mixed'] {
+    background: #e8f1fb;
+    border: 1px dashed #0070c0;
   }
   .tb-btn svg {
     width: 16px;
@@ -2978,6 +3163,7 @@
     padding-left: 1rem;
     flex: 1;
   }
+  .warning-banner ul { max-height: 8rem; overflow-y: auto; }
   .export-progress {
     background: #d1ecf1;
     border-bottom-color: #9ecfe0;
@@ -3003,8 +3189,8 @@
   }
   .slide-navigation-heading { display: flex; align-items: center; justify-content: space-between; margin: .1rem .1rem .55rem; font-size: .76rem; color: #344966; }
   .slide-navigation-heading span { font-variant-numeric: tabular-nums; font-size: .68rem; color: #76859a; }
-  .slide-actions { display: flex; flex-wrap: wrap; gap: .25rem; margin-bottom: .75rem; }
-  .slide-actions button { flex: 1; min-width: 44px; padding: .4rem .15rem; border: 1px solid #d3ddeb; border-radius: 4px; color: #385170; background: #fff; font-size: .65rem; cursor: pointer; white-space: nowrap; }
+  .slide-actions { display: grid; grid-template-columns: repeat(2, 1fr); gap: .25rem; margin-bottom: .75rem; }
+  .slide-actions button { min-width: 44px; padding: .4rem .15rem; border: 1px solid #d3ddeb; border-radius: 4px; color: #385170; background: #fff; font-size: .65rem; cursor: pointer; white-space: nowrap; }
   .slide-actions button:hover:not(:disabled) { background: #e7effb; border-color: #7da4d5; }
   .slide-actions button:disabled { opacity: .4; cursor: default; }
   .slide-actions .delete-slide { color: #974250; }
@@ -3127,6 +3313,44 @@
   .inspector-actions {
     display: flex;
     gap: 0.35rem;
+  }
+  .font-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 4.5rem;
+    gap: 0.35rem;
+  }
+  .font-row .field,
+  .font-row input,
+  .font-row select,
+  .text-color .hex {
+    min-width: 0;
+  }
+  .font-row input,
+  .font-row select,
+  .text-color input {
+    height: 30px;
+    box-sizing: border-box;
+    border: 1px solid #b8c2d3;
+    border-radius: 5px;
+    background: white;
+    color: #273043;
+  }
+  .text-color,
+  .paragraphs {
+    margin-top: 0.45rem;
+  }
+  .text-color input[type="color"] {
+    width: 36px;
+    padding: 2px;
+  }
+  .text-color .hex {
+    flex: 1;
+    padding: 0 0.35rem;
+    font: 0.8rem ui-monospace, monospace;
+  }
+  .paragraphs .tb-btn {
+    flex: 1;
+    font-size: 0.8rem;
   }
   .arrange-grid {
     display: grid;

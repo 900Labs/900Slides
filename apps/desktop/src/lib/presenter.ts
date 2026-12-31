@@ -48,8 +48,6 @@ export const PRESENTER_EVENTS = {
   filters: 'presenter:filters',
   /** Magic Move morph payload: previous slide + interpolation frames. */
   morph: 'presenter:morph',
-  /** Both windows should close. */
-  exit: 'presenter:exit',
 } as const
 
 /** Payload for {@link PRESENTER_EVENTS.laser}. */

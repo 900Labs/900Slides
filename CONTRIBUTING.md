@@ -8,6 +8,7 @@ pull request.
 
 - Rust 1.92.0, pinned by `rust-toolchain.toml`
 - Node.js 20.19 or newer, 22.12 or newer, or 24 or newer
+- Python 3 for fixture tests and PR privacy checks (standard library only)
 - The [Tauri v2 system prerequisites](https://v2.tauri.app/start/prerequisites/)
 
 ## Getting started
@@ -29,7 +30,8 @@ Run the full local gate before opening a pull request. Every check must pass:
 
 The automated gate checks the 11-crate workspace (formatting, clippy, tests),
 then the frontend (typecheck, unit tests, production build), then the separate
-Tauri crate (formatting, clippy, tests), and finally the public-release gate.
+Tauri crate (formatting, clippy, tests), the synthetic PPTX fixtures, the
+PR privacy checker tests and the public-release gate.
 Install dependencies with `npm ci --prefix apps/desktop` before running it.
 
 Complete the required native smoke test after the automated gate:
@@ -46,6 +48,32 @@ platforms; package installation still requires a platform smoke test.
 
 If a command fails, fix the issue and re-run from the top. Do not open a pull
 request with a failing gate.
+
+## Sprint closeout
+
+- Add or update `docs/sprint-records/wave-N.md` with what changed, the checks
+  performed and their results, and any open issues or release gates.
+- Update the relevant `[Unreleased]` section in `CHANGELOG.md` and link to
+  the sprint record.
+- Update `README.md` when supported features or limitations change. Update the
+  roadmap, release notes, or acceptance requirements when the sprint changes them.
+- Update GitHub through a pull request for each sprint. Check the staged diff,
+  new files, fixtures and commit metadata before pushing the sprint branch.
+  Keep the local wiki, personal notes and build outputs out of Git.
+- Before creating or editing a PR, write its exact title and description in
+  separate text files outside the checkout. Run
+  `python3 scripts/check-pr-privacy.py TITLE_FILE BODY_FILE` and review the
+  text yourself. Repeat both checks after any edits. Publish only the checked
+  text. Check the resulting PR on GitHub.
+- Resolve review findings and wait for CI to pass on the current PR revision
+  before merging. Verify the merge and CI on the default branch. If blocked,
+  record what remains open and link the PR when available.
+
+The checker flags common patterns and reports locations without quoting the
+input. It cannot recognize every private detail. Keep names, email addresses,
+local paths, machine identifiers, credentials and private context out of PR
+text, including comments, links and code blocks. Summarize test results in
+your own words. Use repository-relative paths for source references.
 
 ## Project conventions
 
@@ -70,6 +98,7 @@ request with a failing gate.
       test against a generated or sanitized fixture.
 - [ ] Documentation is updated if behavior, workflows, or public APIs change.
 - [ ] No secrets, local paths, hostnames, or telemetry are introduced.
+- [ ] The final title and description passed local privacy checks and manual review.
 
 ## Compatibility fixtures
 

@@ -42,22 +42,40 @@ sibling in that family, and it is built to remain that way.
 
 **Slide editing**
 
-- **Slide organization**: add, move up/down and delete slides, with undo. The
-  final slide is retained; reordering and deletion persist when saving PPTX.
+- **Slide organization**: add, duplicate, move up/down and delete slides,
+  with undo. A duplicate is inserted after its source and can be edited
+  independently. Slide order persists when saving PPTX, and a deck keeps
+  at least one slide.
 
 - **Rich text** in every text box: bold, italic, underline, strikethrough,
-  super/subscript, inline code, links, headings (H1–H6), blockquotes, fenced
-  code blocks with stepped line-range highlighting (`1-3|4|5,7`), and indent
-  levels.
+  super/subscript, inline code, links, headings (H1–H6), blockquotes and fenced
+  code blocks with stepped line-range highlighting (`1-3|4|5,7`).
+  Select a text box and open **Text** to choose a font, point size and color,
+  align paragraphs left, center or right, add bullets or numbering, and
+  change indentation. Select specific words to style only those characters.
+  Paragraph controls affect the paragraphs you select. At a caret, text
+  styles apply as you type. Press **Esc** in the box to preview mixed styles.
+  Choose **Theme font**, clear the size, or use **Auto** for color to reset
+  individual overrides.
 - **Images and shapes**: PNG, JPEG, GIF, WebP, and SVG, plus geometric shapes
   (rectangle, rounded rectangle, ellipse, triangle, line, arrow, right-arrow
   callout, five-point star). Objects can be moved and resized; geometric shapes
   have fill, outline, opacity, and shadow controls. Imported image crops and
   rotations render, but dedicated crop/rotation controls remain open.
-- **Tables** up to 50 rows × 50 columns with text editing and row/column
-  insertion and deletion. Imported fills, borders, header rows, cell alignment,
-  and dimensions render; dedicated cell-formatting and row/column resize
-  controls remain open.
+  Select an image and use **Style → Image description** to edit or clear its
+  alt text in PPTX.
+- **Tables** up to 50 rows × 50 columns with rich text and row/column
+  insertion and deletion. Select words in a cell and use the toolbar or
+  **Text** to change their font, size, color or emphasis. The **Text**
+  inspector also sets line spacing and space before or after a paragraph.
+  Enter a value such as `125%` or `14 pt`, or clear it for Auto.
+  Set the default tab interval or add left, center, right and decimal
+  stops in points. Choose **Insert tab** to put a tab in the text.
+  **Tab** still moves focus. Press **Esc** to preview the full layout.
+  Imported fills, borders, header rows, alignment and dimensions render.
+  Controls for fills, borders and resizing remain open. See the
+  [table text](docs/sprint-records/wave-35.md) and
+  [spacing and tab checks](docs/sprint-records/wave-36.md).
 - **Charts** (bar, column, line, area, pie, scatter) with an in-place
   data-table editor for categories, series, and values. Switch the chart type
   at any time.
@@ -89,21 +107,37 @@ sibling in that family, and it is built to remain that way.
 - **Named, collapsible sections**, **rich-text speaker notes**, **find and
   replace** (Cmd/Ctrl+F), a **keyboard-shortcuts dialog** (`?`), and a
   **high-contrast theme** toggle.
+- **Keyboard editing** for text and shape placement, chart data, the inspector,
+  and presentation controls. See the [Wave 31 macOS results](docs/sprint-records/wave-31.md).
+- **Chart accessibility labels** include the chart type and title or series
+  names. See the [Wave 32 verification status](docs/sprint-records/wave-32.md).
+- **Speaker notes** save supported formatting and line breaks in the native
+  PPTX notes body. See the [Wave 27 sprint record](docs/sprint-records/wave-27.md).
 
 **Formats & fidelity**
 
-- **Lossless PPTX**: unedited parts of the package are carried as opaque
-  objects and re-emitted unchanged; save regenerates only the slides you
-  touched. A per-slide **loss ledger** warns you about content that is preserved
-  but not yet editable (e.g. SmartArt).
-- **ODP import and export library** (OpenDocument Presentation). The current
-  desktop file chooser exposes PPTX; ODP UI integration remains open.
-- **Deterministic export** to **SVG** (per slide), **PNG** (2× retina, per
-  slide), and **PDF** (entire deck) — fully offline, identical inputs yield
-  byte-identical output.
-- **Bundled render/export fonts** (Inter, Source Serif 4, JetBrains Mono) reduce
-  dependence on installed fonts. Editor substitution and additional script
-  coverage still require qualification.
+- **Native PPTX** preserves untouched parts of the package byte-for-byte.
+  If the slide and notes masters share a theme file, saving gives
+  the notes their own copy to prevent a [PowerPoint repair prompt](docs/sprint-records/wave-34.md).
+  Choose **Save As** to keep the original. A per-slide **loss ledger** warns
+  you about preserved content that you cannot yet edit, such as SmartArt.
+- **OpenDocument Presentation (.odp)** opens as an editable presentation.
+  Save writes a new PPTX. Choose **Export → ODP** to create a separate ODP
+  copy. Supported content includes speaker notes, images with alt text,
+  editable tables, and simple bar and column charts. In table cells,
+  other readers see percentage gaps before and after paragraphs as
+  fixed distances. 900Slides can recover the percentages when you
+  reopen the ODP. See the [spacing and default tab checks](docs/sprint-records/wave-37.md)
+  and the
+  [Wave 30 interoperability results](docs/sprint-records/wave-30.md#office-round-trips).
+- **Offline exports** to **SVG** (per slide), **PNG** (per slide), and **PDF**
+  (entire deck as rasterized pages). PNG and PDF wrap body text to the width
+  of its text box. See the packaged macOS
+  [Wave 26 export results](docs/sprint-records/wave-26.md).
+- **Bundled editor and export fonts** (Inter, Source Serif 4, JetBrains Mono) reduce
+  dependence on installed fonts. Before PNG or PDF export, 900Slides reports
+  the requested and substituted families when the export uses a different
+  bundled family.
 
 **Private & resilient**
 
@@ -116,8 +150,12 @@ sibling in that family, and it is built to remain that way.
   and a personal dictionary that persists across sessions.
 - **Safer file workflow**: Save reuses the current PPTX path; Save As creates
   a copy. New, Open, and Quit protect unsaved work with Save / Discard / Cancel.
-- **Crash recovery**: text, table cells, and notes commit while you type;
-  debounced recovery snapshots and a startup recovery prompt help recover work.
+  If the original PPTX has changed, been replaced or disappeared, Save offers
+  **Cancel** to keep editing or **Save a Copy** to keep both versions.
+  Subsequent saves go to the copy. Detection happens at save time.
+- **Crash recovery** uses debounced snapshots and a startup restore prompt.
+  Packaged macOS testing recovered title, table, and rich-text speaker-note
+  edits after a forced quit. See the [Wave 27 notes results](docs/sprint-records/wave-27.md#packaged-speaker-note-results).
 - **Bounded preview caches**: viewport-aware thumbnails release offscreen SVGs
   and use a byte budget. The active deck and its source media still require RAM.
 - **Local history, comments, and document accessibility checks** are available.
@@ -140,8 +178,8 @@ sibling in that family, and it is built to remain that way.
    (e.g. SmartArt) appears as a labelled placeholder — preserved on save but
    not modifiable.
 5. Choose **Save** to write a `.pptx`, or use the Export menu for SVG, PNG,
-   or PDF. For imported PPTX, save patches supported edited parts and preserves
-   untouched package content; ODP conversion has a separate compatibility scope.
+   PDF, or ODP. When you open an ODP, the original stays intact and the first
+   **Save** asks where to write the PPTX.
 6. Choose **Present** to open dual-display mode: a presenter window and a
    fullscreen audience window. Navigate with arrow keys, space, Home, End, and
    Escape. Press `B` / `W` for a black/white Q&A slide, `L` for the laser
@@ -151,9 +189,12 @@ sibling in that family, and it is built to remain that way.
 
 After an edit, 900Slides waits for activity to settle, then writes a recovery
 snapshot to the app data directory. Recovery files are separate from the file
-you opened, and a normal save retires the corresponding snapshot. If recovery
-snapshots are found at startup, the app lists them newest first — restore one,
-discard one, or skip to a new deck.
+you opened. If recovery snapshots are found at startup, the app lists them
+newest first. You can restore a snapshot, discard it, or skip to a new deck.
+Saving a restored deck successfully clears the snapshot you restored.
+Cancelling or failing to save leaves it available for recovery. The packaged
+macOS app opened without a repeat prompt after a successful save and clean
+quit. See the [Wave 27 recovery results](docs/sprint-records/wave-27.md#packaged-recovery-prompt-results).
 
 ## What it does not do (yet)
 
@@ -161,10 +202,10 @@ The next milestone is a dependable everyday editor on supported modest hardware.
 These remain open acceptance gaps ([roadmap](docs/ROADMAP.md)):
 
 - Verified 2 GB / 4 GB device performance and clean offline installation on Windows/Linux.
-- Desktop ODP controls, slide duplication, full mixed-style text editing,
-  and broader PowerPoint/LibreOffice interoperability coverage, master-layout fidelity,
-  and clear font substitution reporting.
-- Complete image alt-text editing, keyboard/screen-reader audits, localized UI,
+- Live mixed typography while typing, broader PowerPoint and LibreOffice
+  compatibility, full master and layout fidelity, and editor and per-character
+  font substitution reporting.
+- Broader keyboard and screen-reader qualification, localized UI,
   and RTL/CJK validation. The current UI and spell checker are English-first.
 - A notarized macOS distribution and a signed Windows installer.
 - Collaboration, mobile/web clients, and on-device AI features remain deferred.

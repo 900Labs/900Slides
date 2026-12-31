@@ -43,6 +43,30 @@ test('a failed commit retains the newest draft and explicit flush retries it', a
   assert.equal(queue.isDirty(), false)
 })
 
+test('each format action remains an ordered undo step through overlapping commits', async () => {
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const history = ['original']
+  const queue = createDraftQueue({
+    commit: async (value) => {
+      if (value === 'typed') await gate
+      history.push(value)
+    },
+  })
+  queue.set('text', 'typed')
+  queue.set('text', 'first toggle', { separate: true })
+  const flushing = queue.flush()
+  await Promise.resolve()
+  queue.set('text', 'second toggle', { separate: true })
+  queue.set('text', 'more input')
+  queue.set('text', 'latest input')
+  assert.equal(queue.peek('text'), 'latest input')
+  release()
+  await flushing
+  assert.deepEqual(history, ['original', 'typed', 'first toggle', 'second toggle', 'latest input'])
+  assert.equal(queue.peek('text'), undefined)
+})
+
 test('continuous typing commits by the maximum wait and dispose cancels timers', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const calls = []

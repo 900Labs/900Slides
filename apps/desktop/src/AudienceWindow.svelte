@@ -2,6 +2,7 @@
   import { invoke } from '@tauri-apps/api/core'
   import { listen, type UnlistenFn, type Event } from '@tauri-apps/api/event'
   import SlideCanvas from './SlideCanvas.svelte'
+  import { fitCanvasScale } from './lib/canvasScale.js'
   import type { ColorDto, PresenterState, ProjectorFiltersDto } from './lib/types'
   import {
     PRESENTER_EVENTS,
@@ -34,6 +35,12 @@
   let filterCss = $derived(projectorFilterCss(appliedFilters))
   /** Bound stage element, used to measure the rendered slide. */
   let stageEl = $state<HTMLElement | null>(null)
+  let stageWidth = $state(0)
+  let stageHeight = $state(0)
+  const slideWidthEmu = $derived(presenterState?.slideSize?.widthEmu ?? 12_192_000)
+  const slideHeightEmu = $derived(presenterState?.slideSize?.heightEmu ?? 6_858_000)
+  const stageScale = $derived(fitCanvasScale(stageWidth, stageHeight, slideWidthEmu, slideHeightEmu, 0))
+
   /** Rendered slide box in stage-local pixels. */
   let slideRect = $state<SlideRect | null>(null)
   /** Active Magic Move morph mirrored from the control window. */
@@ -87,33 +94,21 @@
     on<MorphPayload>(PRESENTER_EVENTS.morph, (payload) => {
       morph = payload
     })
-    on<unknown>(PRESENTER_EVENTS.exit, () => {
-      window.close()
-    })
-
     return () => {
       cancelled = true
       for (const un of unlisteners) un()
     }
   })
 
-  // Keep the slide box measurement current as the window resizes.
+  // The transformed rectangle changes when the stage resizes or the
+  // slide's scale changes. Re-read it after Svelte updates the canvas.
   $effect(() => {
-    const stage = stageEl
-    if (!stage) return
-    const update = (): void => {
-      slideRect = slideRectFromStage(stage)
-    }
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(stage)
-    return () => observer.disconnect()
-  })
-
-  // Re-measure after a slide change, since re-rendering resets the layout.
-  $effect(() => {
+    void stageWidth
+    void stageHeight
+    void slideWidthEmu
+    void slideHeightEmu
     void presenterState?.currentSlide.id
-    if (stageEl) slideRect = slideRectFromStage(stageEl)
+    slideRect = slideRectFromStage(stageEl)
   })
 
   // Mirror the control window's Magic Move morph once both canvases render.
@@ -160,22 +155,38 @@
   }
 </script>
 
-<div class="audience" role="application" aria-label="Audience view">
+<svelte:window onkeydown={(event) => {
+  if (event.key === 'Escape' && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    event.preventDefault()
+    void invoke('return_to_presenter')
+  }
+}} />
+
+<main class="audience" aria-label="Audience view">
   {#if presenterState}
-    <div class="stage" bind:this={stageEl}>
+    <div
+      class="stage"
+      bind:this={stageEl}
+      bind:clientWidth={stageWidth}
+      bind:clientHeight={stageHeight}
+    >
       {#key presenterState.currentSlide.id}
         <div
           class="stage-content {transitionClass()}"
           style:--transition-duration="{transitionDurationMs()}ms"
+          onanimationend={(event) => {
+            if (event.target === event.currentTarget) slideRect = slideRectFromStage(stageEl)
+          }}
           style:filter={filterCss || 'none'}
         >
           <SlideCanvas
             slide={presenterState.currentSlide}
-            background={backgroundColor()}
+            background={presenterState.currentSlide.background ?? backgroundColor()}
             bodyFont={presenterState.bodyFont}
             headingFont={presenterState.headingFont}
             media={presenterState.media}
             slideSize={presenterState.slideSize}
+            scale={stageScale}
             highContrast={presenterState.highContrast}
             readonly
             {activeBuildStep}
@@ -193,6 +204,7 @@
             headingFont={presenterState.headingFont}
             media={presenterState.media}
             slideSize={presenterState.slideSize}
+            scale={stageScale}
             highContrast={presenterState.highContrast}
             readonly
           />
@@ -240,7 +252,7 @@
       <div class="blank" class:black={blankMode === 'black'} class:white={blankMode === 'white'}></div>
     {/if}
   {/if}
-</div>
+</main>
 
 <style>
   :global(body) {

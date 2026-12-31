@@ -12,3 +12,5 @@ slides-chart = { path = "../slides-chart" }
 slides-animation = { path = "../slides-animation" }
 base64 = { workspace = true }
 twox-hash = { workspace = true }
+unicode-segmentation = "1.13.3"
+usvg = { workspace = true }

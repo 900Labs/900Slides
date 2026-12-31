@@ -9,6 +9,17 @@ use tauri::{
     Emitter, Manager,
 };
 
+/// Share the exporter's bundled typefaces with every local webview without
+/// packaging a second copy or accepting a font path from a document.
+#[tauri::command]
+fn bundled_font(family: String) -> Result<tauri::ipc::Response, String> {
+    slides_render::BUNDLED_FONTS
+        .iter()
+        .find(|(_, names)| names[0] == family)
+        .map(|(bytes, _)| tauri::ipc::Response::new(bytes.to_vec()))
+        .ok_or_else(|| "Unknown bundled font".into())
+}
+
 fn main() {
     let _version = slides_core::version();
 
@@ -62,11 +73,18 @@ fn main() {
                 MenuItem::with_id(app, "menu_export_png", "Export as PNG", true, None::<&str>)?;
             let export_pdf_item =
                 MenuItem::with_id(app, "menu_export_pdf", "Export as PDF", true, None::<&str>)?;
+            let export_odp_item =
+                MenuItem::with_id(app, "menu_export_odp", "Export as ODP", true, None::<&str>)?;
             let export_sub = Submenu::with_items(
                 app,
                 "Export",
                 true,
-                &[&export_svg_item, &export_png_item, &export_pdf_item],
+                &[
+                    &export_svg_item,
+                    &export_png_item,
+                    &export_pdf_item,
+                    &export_odp_item,
+                ],
             )?;
             let file_menu = Submenu::with_items(
                 app,
@@ -109,6 +127,11 @@ fn main() {
                 &[
                     &undo_item,
                     &redo_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::cut(app, None)?,
+                    &PredefinedMenuItem::copy(app, None)?,
+                    &PredefinedMenuItem::paste(app, None)?,
+                    &PredefinedMenuItem::select_all(app, None)?,
                     &PredefinedMenuItem::separator(app)?,
                     &find_item,
                     &find_replace_item,
@@ -171,7 +194,7 @@ fn main() {
                 "menu_present",
                 "Start Presentation",
                 true,
-                Some("CmdOrCtrl+Return"),
+                Some("CmdOrCtrl+Enter"),
             )?;
 
             let slideshow_menu = Submenu::with_items(app, "Slide Show", true, &[&present_item])?;
@@ -226,6 +249,7 @@ fn main() {
         .manage(commands::AppState::new())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            bundled_font,
             commands::new_deck,
             commands::open_deck,
             commands::save_deck,
@@ -241,10 +265,12 @@ fn main() {
             commands::add_shape,
             commands::add_text_box,
             commands::new_slide,
+            commands::duplicate_slide,
             commands::move_slide,
             commands::delete_slide,
             commands::update_shape_transform,
             commands::update_shape_style,
+            commands::update_image_alt_text,
             commands::delete_shape,
             commands::add_table,
             commands::set_cell_text,
@@ -279,11 +305,16 @@ fn main() {
             commands::export_svg,
             commands::export_png,
             commands::export_pdf,
+            commands::get_export_font_warnings,
+            commands::get_odp_export_warnings,
+            commands::export_odp,
             commands::compute_morph,
             commands::undo,
             commands::redo,
             commands::get_loss_ledger,
             commands::start_presenter,
+            commands::return_to_presenter,
+            commands::stop_presenter,
             commands::get_presenter_state,
             commands::presenter_next,
             commands::presenter_previous,
